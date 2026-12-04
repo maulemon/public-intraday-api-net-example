@@ -1,0 +1,2 @@
+# Local overrides with credentials — never commit (loaded as optional by Program.cs)
+appsettings.local.json
