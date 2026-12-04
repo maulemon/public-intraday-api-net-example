@@ -178,7 +178,7 @@ The first `contract` event after cursor 26 was seq 28: **one snapshot frame of 1
 | `conn <c> refresh skip` | Skips the next automatic refresh. `token.refresh-skipped` is recorded, then `token.expired` at `validTo` if the socket is still open. No further automatic refresh on that socket until `conn <c> refresh` |
 | `conn <c> slow <ms>` | Reads at most one frame every `<ms>` (0 = off), so the server's send queue fills (slow consumer) |
 | `conn <c> pause <s>` | Stops reading for `<s>` seconds once (`receive.paused` / `receive.resumed`) |
-| `conn <c> rcvbuf <bytes>` | Fixed TCP receive buffer (`SO_RCVBUF`) **from the next connection** (0 = OS default with auto-tuning). Follow with `conn <c> close` to apply now. Without it, the OS buffer absorbs megabytes and `slow` never fills the server's queue (A7) |
+| `conn <c> rcvbuf <bytes>` | Fixed TCP receive buffer (`SO_RCVBUF`) **from the next connection** (0 = OS default with auto-tuning). Follow with `conn <c> close` to apply now. Without it, the OS buffer absorbs megabytes and `slow` never fills the server's queue (A7). `status` `hooks.receiveBufferBytes` / `hooks.deflate` show the values for the *next* connection; the size the OS applied is on `ws.open` |
 | `conn <c> deflate on\|off` | Offer permessage-deflate **from the next connection**. `off` stops compression from hiding the backlog |
 | `conn pmd2\|stomp open` / `stop` | Starts / stops the optional connections |
 
