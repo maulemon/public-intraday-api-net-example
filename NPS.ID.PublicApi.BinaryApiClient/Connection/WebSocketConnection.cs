@@ -20,6 +20,9 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     private static readonly TimeSpan MaxBackoff = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan TokenRefreshBuffer = TimeSpan.FromMinutes(5);
 
+    /// <summary>A connection open at least this long resets the back-off after a server close.</summary>
+    private static readonly TimeSpan StableConnection = TimeSpan.FromSeconds(60);
+
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private ClientWebSocket? _ws;
     private string? _wsSession;
@@ -169,8 +172,18 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             try
             {
                 var token = await AcquireTokenAsync("connect", ct);
-                await ConnectAndRunAsync(token, ct);
-                backoff = TimeSpan.FromSeconds(1); // reset on clean exit
+                var connectedFor = await ConnectAndRunAsync(token, ct);
+
+                // Client-initiated close ('conn close' / 'hold'): reconnect immediately.
+                if (_closeSentByClient)
+                {
+                    backoff = TimeSpan.FromSeconds(1);
+                    continue;
+                }
+
+                // Server-initiated close: back off too, or a server that rejects every login
+                // ("can login only once", invalid token) is hammered (A5: 57 logins in 17 s → login throttling).
+                if (connectedFor >= StableConnection) backoff = TimeSpan.FromSeconds(1);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -180,17 +193,31 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             {
                 LogError("ERROR", ex.Message);
                 recorder.RecordControl(LogPrefix, "ws.error", _wsSession, DescribeException(ex));
-
-                Log("RECONNECT", $"Waiting {backoff.TotalSeconds:0}s before reconnecting...");
-                recorder.RecordControl(LogPrefix, "reconnect.wait", _wsSession,
-                    new { delayMs = (long)backoff.TotalMilliseconds, nextAttempt = _attempt + 1 });
-                try { await Task.Delay(backoff, ct); } catch (OperationCanceledException) { break; }
-                backoff = backoff * 2 < MaxBackoff ? backoff * 2 : MaxBackoff;
             }
+
+            if (!await WaitBeforeReconnectAsync(backoff, ct)) break;
+            backoff = backoff * 2 < MaxBackoff ? backoff * 2 : MaxBackoff;
         }
 
         Log("INFO", "Connection stopped.");
         recorder.RecordControl(LogPrefix, "connection.stopped", _wsSession, new { attempts = _attempt });
+    }
+
+    /// <summary>Records and waits the back-off; false when cancelled.</summary>
+    private async Task<bool> WaitBeforeReconnectAsync(TimeSpan backoff, CancellationToken ct)
+    {
+        Log("RECONNECT", $"Waiting {backoff.TotalSeconds:0}s before reconnecting...");
+        recorder.RecordControl(LogPrefix, "reconnect.wait", _wsSession,
+            new { delayMs = (long)backoff.TotalMilliseconds, nextAttempt = _attempt + 1 });
+        try
+        {
+            await Task.Delay(backoff, ct);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
     }
 
     /// <summary>True while a connection started with <see cref="Start"/> is running.</summary>
@@ -482,7 +509,8 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     // Connection loop
     // -------------------------------------------------------------------------
 
-    private async Task ConnectAndRunAsync(string token, CancellationToken ct)
+    /// <returns>How long the WebSocket was open.</returns>
+    private async Task<TimeSpan> ConnectAndRunAsync(string token, CancellationToken ct)
     {
         var sessionId = Guid.NewGuid().ToString("N");
         var isReconnect = _attempt > 0;
@@ -573,6 +601,8 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         {
             _ws = null;
         }
+
+        return sw.Elapsed;
     }
 
     // -------------------------------------------------------------------------

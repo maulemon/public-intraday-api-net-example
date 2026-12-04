@@ -170,6 +170,7 @@ The first `contract` event after cursor 26 was seq 28: **one snapshot frame of 1
 |---|---|
 | `conn <c> close` | Graceful close (code 1000). Auto-reconnects **immediately** with a **new `wsSession`** |
 | `conn <c> abort` | Kills the socket without a close handshake (simulated network failure). Reconnects after back-off (1 s, doubling to 30 s) |
+| *(server close)* | Any close the **server** starts (invalid token, 1009, "can login only once", …) also reconnects after the back-off. The back-off resets to 1 s once a connection has stayed open 60 s |
 | `conn <c> hold` | Closes and **stays disconnected**… |
 | `conn <c> resume` | …until resumed |
 | `conn <c> refresh` | Fetches a new token and sends a token-refresh frame now |
@@ -214,6 +215,7 @@ Injected frames that parse as a `ClientFrame` are recorded as normal `out` frame
 | `"ok":true` but `"sent":[]` | Nothing was sent. `output` says why, usually "Not connected — frame dropped". Check `status`, wait, retry |
 | `ok:false`, `error:"Unknown command…"` | Typo. Run `bapi.sh help` |
 | **After any reconnect, nothing arrives** | The client does **not** resubscribe automatically, by design (PMD, PMD2 and STOMP). Re-issue the subscriptions. Whether the server kept them is itself a finding |
+| `conn pmd2 open` → "API User … can login only once. Disconnecting" | MT allows **one PMD session per user** (A5, 2026-12-04). The rejected connection keeps retrying with back-off; run `conn pmd2 stop`. Repeated logins trigger "Login Throttling limit reached" |
 | `wsSession` changed between two `status` calls | A reconnect happened. Look for `ws.ended`, `ws.close` and `ws.error` events to see why |
 | `bapi.sh` exits 2 (TIMEOUT) | The client is not running or watches another folder. Tell the user; do not try to start it |
 | `events` returns `count:0` after `wait` | Nothing matching arrived in time. Widen `type`, drop filters, or check `status` |
