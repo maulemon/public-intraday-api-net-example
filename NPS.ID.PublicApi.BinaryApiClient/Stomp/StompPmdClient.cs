@@ -28,6 +28,7 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
     private readonly Dictionary<string, string> _subscriptions = new(); // id -> destination
     private int _nextId;
     private volatile bool _stompConnected;
+    private volatile bool _receiptSeen;
 
     public bool StompConnected => IsConnected && _stompConnected;
 
@@ -58,6 +59,15 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
         _stompConnected = false;
         // Server-side subscriptions die with the socket; like BPMD, nothing is re-subscribed automatically.
         lock (_lock) _subscriptions.Clear();
+    }
+
+    /// <summary>R-29: leave cleanly (DISCONNECT with receipt, wait up to 2 s) so the server frees the user's session.</summary>
+    protected override async Task BeforeCloseAsync(CancellationToken ct)
+    {
+        if (!_stompConnected) return;
+        _receiptSeen = false;
+        if (!await SendStompAsync("DISCONNECT", [("receipt", "bye")], null, null, ct)) return;
+        for (var i = 0; i < 20 && !_receiptSeen && IsConnected; i++) await Task.Delay(100, ct);
     }
 
     protected override IEnumerable<Task> StartConnectionLoops(CancellationToken ct)
@@ -98,7 +108,7 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
             case 'o':
                 Recorder.RecordControl(LogPrefix, "sockjs.open", WsSession, new { });
                 await SendStompAsync("CONNECT",
-                    [("accept-version", "1.2,1.1,1.0"), (AuthHeader, CurrentToken ?? ""), ("heart-beat", $"0,{settings.Stomp.HeartbeatOutgoingMs}")],
+                    [("accept-version", "1.2,1.1,1.0"), (AuthHeader, CurrentToken ?? ""), ("heart-beat", $"{settings.Stomp.HeartbeatOutgoingMs},0")],
                     null, null, ct);
                 return;
 
@@ -157,6 +167,9 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
             case "CONNECTED":
                 _stompConnected = true;
                 Log("CONNECTED", $"version={headers.GetValueOrDefault("version")} heart-beat={headers.GetValueOrDefault("heart-beat")}");
+                break;
+            case "RECEIPT":
+                _receiptSeen = true;
                 break;
             case "ERROR":
                 LogError("ERROR", headers.GetValueOrDefault("message") ?? body);

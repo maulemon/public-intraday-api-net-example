@@ -14,6 +14,7 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Recording;
 public sealed class Redactor(bool enabled, string? username)
 {
     public const string UsernamePlaceholder = "<username>";
+    public const string CompanyUserPlaceholder = "<company-user>";
 
     private readonly string? _username = string.IsNullOrWhiteSpace(username) ? null : username;
 
@@ -37,11 +38,52 @@ public sealed class Redactor(bool enabled, string? username)
         return copy;
     }
 
+    private bool IsOther(string? userId) =>
+        !string.IsNullOrEmpty(userId) && !string.Equals(userId, _username, StringComparison.OrdinalIgnoreCase);
+
+    private bool RedactInPlace(OrderExecutionReport r)
+    {
+        if (!IsOther(r.UserId)) return false;
+        r.UserId = CompanyUserPlaceholder;
+        if (r.HasText) r.Text = "<redacted>";
+        return true;
+    }
+
+    /// <summary>Redacted copy of a cached execution report for control API replies (R-30).</summary>
+    public OrderExecutionReport Order(OrderExecutionReport r)
+    {
+        if (!Enabled) return r;
+        var copy = r.Clone();
+        return RedactInPlace(copy) ? copy : r;
+    }
+
+    /// <summary>
+    /// R-30: execution reports and private trades cover every user of the company. Another user's id becomes
+    /// <c>&lt;company-user&gt;</c> and their free text (may hold an e-mail) <c>&lt;redacted&gt;</c>. Null when nothing changed.
+    /// </summary>
+    private ServerFrame? OtherUsers(ServerFrame frame)
+    {
+        var copy = frame.Clone();
+        var changed = false;
+        foreach (var r in copy.OrderExecutionReport?.OrderExecutionReports ?? [])
+            changed |= RedactInPlace(r);
+        foreach (var leg in (copy.PrivateTrade?.PrivateTrades ?? []).SelectMany(t => t.Legs))
+        {
+            if (!leg.HasUserId || !IsOther(leg.UserId)) continue;
+            leg.UserId = CompanyUserPlaceholder;
+            if (leg.HasText) leg.Text = "<redacted>";
+            changed = true;
+        }
+        return changed ? copy : null;
+    }
+
     /// <summary>
     /// Returns a redacted copy of a trading server frame carrying configuration, or null when nothing was redacted.
     /// </summary>
     public ServerFrame? ConfigurationFrame(ServerFrame frame)
     {
+        if (Enabled && frame.PayloadCase is ServerFrame.PayloadOneofCase.OrderExecutionReport or ServerFrame.PayloadOneofCase.PrivateTrade)
+            return OtherUsers(frame);
         if (!Enabled || frame.PayloadCase != ServerFrame.PayloadOneofCase.Configuration) return null;
         if (frame.Configuration.Configurations.All(c => c.CompanyUsers.Count == 0)) return null;
 

@@ -53,6 +53,8 @@ public sealed class LocalViewState(ContractCache contracts, CheckReporter checks
         /// <summary>Incremented when a snapshot follows a delta or a new subscribe; split detection stays within one burst.</summary>
         public long Burst;
         public bool LastWasDelta = true;
+        /// <summary>When our last unsubscribe was sent; deltas already on the wire are not findings (R-26).</summary>
+        public DateTime? UnsubscribedAt;
         public readonly Dictionary<int, long> DuplicateWith = new();
     }
 
@@ -93,7 +95,11 @@ public sealed class LocalViewState(ContractCache contracts, CheckReporter checks
     {
         lock (_lock)
             foreach (var area in areas)
-                AreaOf(area).LastWasDelta = true;
+            {
+                var state = AreaOf(area);
+                state.LastWasDelta = true;
+                state.UnsubscribedAt = null;
+            }
     }
 
     /// <summary>
@@ -110,6 +116,7 @@ public sealed class LocalViewState(ContractCache contracts, CheckReporter checks
             {
                 state.HasSnapshot = false;
                 state.LastWasDelta = true;
+                state.UnsubscribedAt = DateTime.UtcNow;
             }
             foreach (var p in _pending.Values) p.Areas.RemoveWhere(Match);
             foreach (var id in _pending.Where(p => p.Value.Areas.Count == 0).Select(p => p.Key).ToList()) _pending.Remove(id);
@@ -134,6 +141,12 @@ public sealed class LocalViewState(ContractCache contracts, CheckReporter checks
             {
                 area.DeltaFrames++;
                 area.LastWasDelta = true;
+                // R-26: deltas already on the wire within 2 s of our unsubscribe are counted, not applied.
+                if (!area.HasSnapshot && area.UnsubscribedAt is { } at && DateTime.UtcNow - at < TimeSpan.FromSeconds(2))
+                {
+                    checks.Count(Area, "delta-after-unsubscribe");
+                    return;
+                }
                 if (!area.HasSnapshot)
                     Report("delta-before-snapshot", new { area = areaId, contracts = payload.LocalViews.Select(l => l.ContractId) });
                 TrackDuplicate(areaId, area, payload);

@@ -165,7 +165,7 @@ public sealed class ControlServer(
                 return (200, await EventsAsync(r, ct), null);
 
             case "orders":
-                return (200, JsonArray(trading.Orders.All.OrderBy(o => o.OrderId)), null);
+                return (200, JsonArray(trading.Orders.All.OrderBy(o => o.OrderId).Select(recorder.Redactor.Order)), null);
 
             case "contracts":
             {

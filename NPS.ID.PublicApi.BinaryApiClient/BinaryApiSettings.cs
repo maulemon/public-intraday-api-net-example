@@ -101,7 +101,7 @@ public class StompSettings
     public string Version { get; set; } = "v1";
 
     /// <summary>Client heartbeat interval announced in CONNECT and sent while connected.</summary>
-    public int HeartbeatOutgoingMs { get; set; } = 1000;
+    public int HeartbeatOutgoingMs { get; set; } = 10000;
 
     /// <summary>Optional separate token endpoint for STOMP; empty = the BinaryApi SsoUrl.</summary>
     public string SsoUrl { get; set; } = "";

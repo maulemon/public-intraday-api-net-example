@@ -57,7 +57,7 @@ Steps 2–6 can also be written once as a scenario script and run with `bapi.sh 
 - **No `exec quit`** unless the user asked. It stops the client for everyone, and you cannot start it again.
 - **Never edit or delete** files in `sessions/`. They are the evidence.
 - **Never assume an interpretation is a rule.** The `check.*` findings are deviations from *assumptions* (see [§8](#8-consistency-checks)). Report them as observations.
-- **Never write the username or company users' names into documents.** The client redacts them (`<username>`, `companyUsers` as a count); keep it that way when you copy text from older recordings.
+- **Never write the username or company users' names into documents.** The client redacts them (`<username>`, `companyUsers` as a count, other company users' `userId` as `<company-user>` and their order `text` as `<redacted>`); keep it that way when you copy text from older recordings.
 
 ---
 
@@ -149,7 +149,7 @@ The first `contract` event after cursor 26 was seq 28: **one snapshot frame of 1
 | Command | Effect |
 |---|---|
 | `csub` / `cunsub` | Contracts |
-| `lvsub <area …>` / `lvunsub [area …]` | Local view order books per delivery area (`lvunsub` with no areas = all). `lvunsub` also forgets those books, so a later `lvsub` starts from its snapshot |
+| `lvsub <area …>` / `lvunsub [area …]` | Local view order books per delivery area (`lvunsub` with no areas = all). `lvunsub` also forgets those books, so a later `lvsub` starts from its snapshot. Deltas arriving within 2 s after `lvunsub` are only counted (`delta-after-unsubscribe` in `checks`) |
 | `dasub` / `daunsub` | Delivery areas (use this to discover area ids) |
 | `tsub` / `tunsub` | Ticker (public trades) |
 | `pssub <area …>` / `psunsub [area …]` | Public statistics |
@@ -180,7 +180,7 @@ The first `contract` event after cursor 26 was seq 28: **one snapshot frame of 1
 | `conn <c> pause <s>` | Stops reading for `<s>` seconds once (`receive.paused` / `receive.resumed`) |
 | `conn <c> rcvbuf <bytes>` | Fixed TCP receive buffer (`SO_RCVBUF`) **from the next connection** (0 = OS default with auto-tuning). Follow with `conn <c> close` to apply now. Without it, the OS buffer absorbs megabytes and `slow` never fills the server's queue (A7). `status` `hooks.receiveBufferBytes` / `hooks.deflate` show the values for the *next* connection; the size the OS applied is on `ws.open` |
 | `conn <c> deflate on\|off` | Offer permessage-deflate **from the next connection**. `off` stops compression from hiding the backlog |
-| `conn pmd2\|stomp open` / `stop` | Starts / stops the optional connections |
+| `conn pmd2\|stomp open` / `stop` | Starts / stops the optional connections. `stomp stop` sends a STOMP `DISCONNECT` with receipt first |
 
 **Injection and recording**
 
@@ -189,7 +189,7 @@ The first `contract` event after cursor 26 was seq 28: **one snapshot frame of 1
 | `send <c> json <ClientFrame JSON>` | Sends a hand-built frame, e.g. `send pmd json {"subscribe":{"localView":{"deliveryAreas":[8,8]}}}`. Protobuf JSON names (camelCase) |
 | `send <c> b64 <base64>` | Sends raw bytes as a binary frame. No argument (or `""`) sends an **empty** binary frame |
 | `send <c> text <text>` | Sends a text frame |
-| `send <c> size <bytes>` | Sends a heartbeat padded with an unknown field to about `<bytes>` (oversized frame) |
+| `send <c> size <bytes>` | Sends a heartbeat padded with an unknown field to exactly `<bytes>` bytes (oversized frame) |
 | `mark <text>` | Scenario marker in the recording (`type` `scenario.mark`) |
 | `print on\|off` | Console printing of market data. Recording is unaffected. Switched off automatically above 50 frames/s (`guard.print-off`) |
 | `hb [pmd\|trd\|pmd2]` | Sends a heartbeat frame |

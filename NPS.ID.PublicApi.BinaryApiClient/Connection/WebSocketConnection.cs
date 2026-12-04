@@ -131,6 +131,9 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// <summary>Called when a new WebSocket session is open, before any frame of it is processed.</summary>
     protected virtual void OnSessionStarted(string wsSession) { }
 
+    /// <summary>Protocol-level goodbye before a graceful WebSocket close (STOMP DISCONNECT, R-29).</summary>
+    protected virtual Task BeforeCloseAsync(CancellationToken ct) => Task.CompletedTask;
+
     /// <summary>
     /// Handles one complete WebSocket message. The default parses a protobuf ServerFrame, records it and calls
     /// <see cref="OnFrameAsync"/>; text protocols (STOMP) override this.
@@ -273,6 +276,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         var ws = _ws;
         if (ws is not { State: WebSocketState.Open }) return;
 
+        await BeforeCloseAsync(ct);
         _closeSentByClient = true;
         recorder.RecordControl(LogPrefix, "ws.close-sent", _wsSession,
             new { status = (int)WebSocketCloseStatus.NormalClosure, statusName = nameof(WebSocketCloseStatus.NormalClosure), reason });
@@ -420,7 +424,18 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         return await SendRawAsync(bytes, type, ct) ? $"sent {bytes.Length:N0} bytes ({type})" : "not connected";
     }
 
-    /// <summary>An empty heartbeat ClientFrame plus unknown field 999 (length-delimited), about <paramref name="size"/> bytes.</summary>
+    /// <summary>Padding n with 2 (heartbeat) + 2 (tag 999) + varint length of n + n == total (R-28).</summary>
+    private static int PaddingLength(int total)
+    {
+        for (var lenBytes = 1; lenBytes <= 5; lenBytes++)
+        {
+            var n = total - 4 - lenBytes;
+            if (n >= 0 && CodedOutputStream.ComputeLengthSize(n) == lenBytes) return n;
+        }
+        throw new ArgumentException($"Cannot build a frame of exactly {total} bytes.");
+    }
+
+    /// <summary>An empty heartbeat ClientFrame plus unknown field 999 (length-delimited), exactly <paramref name="size"/> bytes.</summary>
     private byte[] PaddedFrame(int size)
     {
         var heartbeat = ClientFrameDescriptor?.FindFieldByName("heartbeat")
@@ -430,7 +445,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         output.WriteTag(heartbeat.FieldNumber, WireFormat.WireType.LengthDelimited);
         output.WriteLength(0);
         output.WriteTag(999, WireFormat.WireType.LengthDelimited);
-        output.WriteBytes(ByteString.CopyFrom(Enumerable.Repeat((byte)'x', Math.Max(0, size - 10)).ToArray()));
+        output.WriteBytes(ByteString.CopyFrom(Enumerable.Repeat((byte)'x', PaddingLength(size)).ToArray()));
         output.Flush();
         return ms.ToArray();
     }
@@ -445,7 +460,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
 
         IMessage? parsed = null;
         var descriptor = ClientFrameDescriptor;
-        if (type == WebSocketMessageType.Binary && descriptor is not null)
+        if (type == WebSocketMessageType.Binary && descriptor is not null && bytes.Length > 0) // R-27: 0 bytes = ws.injected
         {
             try { parsed = descriptor.Parser.ParseFrom(bytes); }
             catch (InvalidProtocolBufferException) { }
