@@ -121,11 +121,9 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
                 if (args.Length < 2) throw new CommandException($"Usage: send <{Connections.Names}> <json|b64|text|size> <argument…>");
                 var target = connections.Find(args[0]) ?? throw new CommandException($"Unknown connection '{args[0]}'. Use {Connections.Names}.");
                 var mode = args[1].ToLowerInvariant();
-                // An empty argument (nothing, "" or '') sends an empty frame: b64 → 0-byte binary, text → empty text (R-24).
+                // No argument, "" or '' = empty (R-24): b64/text send an empty frame; json/size reject it in InjectAsync.
                 var argument = string.Join(' ', args[2..]);
                 if (argument is "\"\"" or "''") argument = "";
-                if (argument.Length == 0 && mode is not ("b64" or "text"))
-                    throw new CommandException($"Usage: send <{Connections.Names}> {mode} <argument…> (only b64 and text may be empty)");
                 try
                 {
                     var result = await target.InjectAsync(mode, argument, ct);
