@@ -23,6 +23,8 @@
     <!-- Generate C# classes from proto; GrpcServices=None = proto-only, no gRPC stubs -->
     <Protobuf Include="Proto\pmd.api.v2.proto" GrpcServices="None" />
     <Protobuf Include="Proto\trading.api.v2.proto" GrpcServices="None" />
+    <!-- Embedded so each recorded session can snapshot the exact schema it was recorded with -->
+    <EmbeddedResource Include="Proto\*.proto" LogicalName="%(Filename)%(Extension)" />
   </ItemGroup>
 
   <ItemGroup>

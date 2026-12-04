@@ -59,6 +59,9 @@ No GitHub Packages authentication is required — uses only public NuGet package
 | `Trading:AbortExisting` | Adds `abortExisting=true` on **reconnect** attempts only, aborting a stale session left after an unclean disconnect |
 | `SsoUrl`, `ClientId`, `ClientSecret` | SSO token endpoint and client used for both connections |
 | `Username`, `Password` | Your API credentials |
+| `Recording:Enabled`, `Recording:Directory` | Persist every sent/received frame as NDJSON (plus `console.log`) to `<Directory>/<UTC timestamp>/` (default `sessions/` under the working directory) |
+| `Recording:MemoryCapacity` | Number of recent frames kept in memory for the control API (default 5000) |
+| `Control:Enabled`, `Control:Port` | Local HTTP control API on `http://localhost:<Port>/` (default 5180) for driving the client from scripts / AI agents — see [AGENTS.md](NPS.ID.PublicApi.BinaryApiClient/AGENTS.md) |
 
 
 **Build & run:**

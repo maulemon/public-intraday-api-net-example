@@ -18,6 +18,9 @@ public sealed class OrderCache
 
     public int Count => _byOrderId.Count;
 
+    /// <summary>Latest execution report of every known order.</summary>
+    public IReadOnlyList<OrderExecutionReport> All => _byOrderId.Values.ToList();
+
     public void Apply(OrderExecutionReportPayload payload)
     {
         foreach (var oer in payload.OrderExecutionReports)

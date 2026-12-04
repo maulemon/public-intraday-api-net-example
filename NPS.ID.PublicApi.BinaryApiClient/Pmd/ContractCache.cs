@@ -19,6 +19,8 @@ public sealed class ContractCache
             _contracts[c.ContractId] = c;
     }
 
+    public IReadOnlyList<Contract> All => _contracts.Values.ToList();
+
     public Contract? Get(long contractId) =>
         _contracts.GetValueOrDefault(contractId);
 

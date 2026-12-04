@@ -405,3 +405,8 @@ FodyWeavers.xsd
 *.iws
 *.iml
 *.ipr
+# Binary API client session recordings
+sessions/
+
+# Local credentials (file is tracked with empty values; local edits are skip-worktree)
+NPS.ID.PublicApi.BinaryApiClient/appsettings.local.json

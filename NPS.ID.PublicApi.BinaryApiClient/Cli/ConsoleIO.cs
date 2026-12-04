@@ -6,6 +6,8 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Cli;
 /// Synchronised console I/O that keeps the user's input prompt visually
 /// separated from asynchronous output.  Output lines are printed above the
 /// prompt, and the prompt is redrawn with whatever the user has typed so far.
+/// When stdin/stdout are redirected (headless, e.g. launched by an agent) the
+/// prompt handling is skipped and plain line I/O is used instead.
 /// </summary>
 public static class ConsoleIO
 {
@@ -15,34 +17,34 @@ public static class ConsoleIO
     private static readonly StringBuilder InputBuffer = new();
     private static bool _promptVisible;
 
+    private static readonly bool Interactive = !Console.IsInputRedirected && !Console.IsOutputRedirected;
+
+    /// <summary>Optional sink receiving every output line (used to persist the console log).</summary>
+    public static Action<string>? Tee { get; set; }
+
     /// <summary>
     /// Writes one or more lines to the console, preserving the current
     /// input prompt.  Thread-safe — can be called from any async context.
     /// </summary>
-    public static void Write(string text)
-    {
-        if (string.IsNullOrEmpty(text)) return;
-
-        lock (Lock)
-        {
-            ClearPromptLine();
-            Console.WriteLine(text);
-            RedrawPrompt();
-        }
-    }
+    public static void Write(string text) => WriteCore(text, error: false);
 
     /// <summary>Same as <see cref="Write"/> but rendered in red.</summary>
-    public static void WriteError(string text)
+    public static void WriteError(string text) => WriteCore(text, error: true);
+
+    private static void WriteCore(string text, bool error)
     {
         if (string.IsNullOrEmpty(text)) return;
+
+        CommandCapture.Current?.AddLine(text);
+        Tee?.Invoke(error ? $"[ERR] {text}" : text);
 
         lock (Lock)
         {
             ClearPromptLine();
             var previous = Console.ForegroundColor;
-            Console.ForegroundColor = ConsoleColor.Red;
+            if (error) Console.ForegroundColor = ConsoleColor.Red;
             Console.WriteLine(text);
-            Console.ForegroundColor = previous;
+            if (error) Console.ForegroundColor = previous;
             RedrawPrompt();
         }
     }
@@ -54,6 +56,10 @@ public static class ConsoleIO
     /// </summary>
     public static async Task<string?> ReadLineAsync(CancellationToken ct)
     {
+        // Redirected stdin reads may not observe cancellation, so detach the wait from the read.
+        if (Console.IsInputRedirected)
+            return await Console.In.ReadLineAsync(ct).AsTask().WaitAsync(ct);
+
         lock (Lock)
         {
             InputBuffer.Clear();
@@ -141,6 +147,7 @@ public static class ConsoleIO
 
     private static void RedrawPrompt()
     {
+        if (!Interactive) return;
         ClearPromptLine();
         Console.Write(Prompt);
         Console.Write(InputBuffer);

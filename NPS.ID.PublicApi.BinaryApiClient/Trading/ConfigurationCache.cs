@@ -12,6 +12,8 @@ public sealed class ConfigurationCache
 
     public bool HasData => _current is not null;
 
+    public ConfigurationRow? Current => _current;
+
     public void Apply(ConfigurationPayload payload)
     {
         // The server sends one row; take the last in case of several.

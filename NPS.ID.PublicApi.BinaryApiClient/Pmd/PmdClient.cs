@@ -1,5 +1,6 @@
 using Google.Protobuf;
 using NPS.ID.PublicApi.BinaryApiClient.Connection;
+using NPS.ID.PublicApi.BinaryApiClient.Recording;
 using NPS.Intraday.Edge.PMD.V2;
 
 namespace NPS.ID.PublicApi.BinaryApiClient.Pmd;
@@ -8,11 +9,31 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Pmd;
 /// Client for the binary Public Market Data (PMD) v2 API.
 /// Subscriptions: local view, delivery areas, contracts, ticker, public statistics, H2H and ATC capacity.
 /// </summary>
-public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient)
-    : WebSocketConnection("PMD", ssoClient)
+public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, FrameRecorder recorder)
+    : WebSocketConnection("PMD", ssoClient, recorder)
 {
     /// <summary>Latest contracts seen on the contract stream (populated after <c>csub</c>).</summary>
     public ContractCache Contracts { get; } = new();
+
+    /// <summary>Consistency findings for PMD streams (<c>check.*</c> events).</summary>
+    public CheckReporter Checks { get; } = new(recorder, "PMD");
+
+    /// <summary>Local view books rebuilt from snapshot + deltas.</summary>
+    public LocalViewState LocalView => _localView ??= new LocalViewState(Contracts, Checks);
+
+    /// <summary>When false, market data frames are recorded but not printed (console output is slow at high rates).</summary>
+    public bool PrintFrames { get; set; } = settings.Pmd.PrintFrames;
+
+    private LocalViewState? _localView;
+    private ContractObserver? _contractObserver;
+    private ContractObserver ContractObserver => _contractObserver ??= new ContractObserver(Contracts, Recorder, Checks);
+
+    protected override void OnSessionStarted(string wsSession)
+    {
+        Checks.NewSession();
+        LocalView.NewSession(wsSession);
+        ContractObserver.NewSession(wsSession);
+    }
 
     // -------------------------------------------------------------------------
     // Connection hooks
@@ -24,9 +45,11 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient)
     protected override IMessage BuildTokenRefreshFrame(string token) =>
         new ClientFrame { TokenRefresh = new TokenRefresh { Token = token } };
 
-    protected override Task OnFrameAsync(MemoryStream frame, CancellationToken ct)
+    protected override MessageParser FrameParser => ServerFrame.Parser;
+
+    protected override Task OnFrameAsync(IMessage frame, CancellationToken ct)
     {
-        var serverFrame = ServerFrame.Parser.ParseFrom(frame);
+        var serverFrame = (ServerFrame)frame;
 
         switch (serverFrame.PayloadCase)
         {
@@ -44,32 +67,34 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient)
                 break;
 
             case ServerFrame.PayloadOneofCase.LocalView:
-                PmdPrinters.PrintLocalView(serverFrame.LocalView);
+                LocalView.Apply(serverFrame.LocalView);
+                if (PrintFrames) PmdPrinters.PrintLocalView(serverFrame.LocalView);
                 break;
 
             case ServerFrame.PayloadOneofCase.DeliveryArea:
-                PmdPrinters.PrintDeliveryArea(serverFrame.DeliveryArea);
+                if (PrintFrames) PmdPrinters.PrintDeliveryArea(serverFrame.DeliveryArea);
                 break;
 
             case ServerFrame.PayloadOneofCase.Contract:
+                ContractObserver.Observe(serverFrame.Contract); // before Apply: compares with the cached version
                 Contracts.Apply(serverFrame.Contract);
-                PmdPrinters.PrintContract(serverFrame.Contract);
+                if (PrintFrames) PmdPrinters.PrintContract(serverFrame.Contract);
                 break;
 
             case ServerFrame.PayloadOneofCase.Ticker:
-                PmdPrinters.PrintTicker(serverFrame.Ticker);
+                if (PrintFrames) PmdPrinters.PrintTicker(serverFrame.Ticker);
                 break;
 
             case ServerFrame.PayloadOneofCase.H2HCapacity:
-                PmdPrinters.PrintH2HCapacity(serverFrame.H2HCapacity);
+                if (PrintFrames) PmdPrinters.PrintH2HCapacity(serverFrame.H2HCapacity);
                 break;
 
             case ServerFrame.PayloadOneofCase.PublicStatistic:
-                PmdPrinters.PrintPublicStatistic(serverFrame.PublicStatistic);
+                if (PrintFrames) PmdPrinters.PrintPublicStatistic(serverFrame.PublicStatistic);
                 break;
 
             case ServerFrame.PayloadOneofCase.AtcCapacity:
-                PmdPrinters.PrintAtcCapacity(serverFrame.AtcCapacity);
+                if (PrintFrames) PmdPrinters.PrintAtcCapacity(serverFrame.AtcCapacity);
                 break;
         }
 

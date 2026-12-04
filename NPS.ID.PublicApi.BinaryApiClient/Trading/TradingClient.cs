@@ -1,5 +1,6 @@
 using Google.Protobuf;
 using NPS.ID.PublicApi.BinaryApiClient.Connection;
+using NPS.ID.PublicApi.BinaryApiClient.Recording;
 using NPS.Intraday.Edge.Trading.V2;
 
 namespace NPS.ID.PublicApi.BinaryApiClient.Trading;
@@ -10,8 +11,8 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Trading;
 /// Requests: order entry, modify, deactivate. Every client frame carries a <c>request_id</c> that the
 /// server echoes on the resulting TradingAck / first snapshot / error frames.
 /// </summary>
-public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClient)
-    : WebSocketConnection("TRD", ssoClient)
+public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClient, FrameRecorder recorder)
+    : WebSocketConnection("TRD", ssoClient, recorder)
 {
     private static readonly TimeSpan AutoHibeHeartbeatInterval = TimeSpan.FromSeconds(1);
 
@@ -59,9 +60,11 @@ public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClien
         }
     }
 
-    protected override Task OnFrameAsync(MemoryStream frame, CancellationToken ct)
+    protected override MessageParser FrameParser => ServerFrame.Parser;
+
+    protected override Task OnFrameAsync(IMessage frame, CancellationToken ct)
     {
-        var serverFrame = ServerFrame.Parser.ParseFrom(frame);
+        var serverFrame = (ServerFrame)frame;
         var requestId = serverFrame.HasRequestId ? serverFrame.RequestId : null;
 
         switch (serverFrame.PayloadCase)
