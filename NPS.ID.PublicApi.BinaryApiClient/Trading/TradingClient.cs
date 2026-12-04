@@ -62,6 +62,8 @@ public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClien
 
     protected override MessageParser FrameParser => ServerFrame.Parser;
 
+    protected override Google.Protobuf.Reflection.MessageDescriptor ClientFrameDescriptor => ClientFrame.Descriptor;
+
     protected override Task OnFrameAsync(IMessage frame, CancellationToken ct)
     {
         var serverFrame = (ServerFrame)frame;

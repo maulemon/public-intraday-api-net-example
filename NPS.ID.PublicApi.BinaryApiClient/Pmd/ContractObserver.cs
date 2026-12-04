@@ -13,7 +13,7 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Pmd;
 /// and reports checks (<c>check.contract</c>): delta-before-snapshot, updated-at-regressed, redundant-update
 /// (delta identical to the cached contract).
 /// </summary>
-public sealed class ContractObserver(ContractCache contracts, FrameRecorder recorder, CheckReporter checks)
+public sealed class ContractObserver(ContractCache contracts, FrameRecorder recorder, CheckReporter checks, string conn = "PMD")
 {
     private const string Area = "contract";
 
@@ -39,7 +39,7 @@ public sealed class ContractObserver(ContractCache contracts, FrameRecorder reco
             if (previous is null)
             {
                 if (!payload.IsSnapshot)
-                    recorder.RecordControl("PMD", "contract.added", _wsSession, new
+                    recorder.RecordControl(conn, "contract.added", _wsSession, new
                     {
                         contractId = c.ContractId, name = c.ContractName, product = c.ProductType.ToString(),
                         deliveryStart = Format.Time(c.DeliveryStartMs),
@@ -72,7 +72,7 @@ public sealed class ContractObserver(ContractCache contracts, FrameRecorder reco
             var to = after.GetValueOrDefault(area);
             if (from?.State == to?.State && from?.OpenAtMs == to?.OpenAtMs && from?.ClosedAtMs == to?.ClosedAtMs) continue;
 
-            recorder.RecordControl("PMD", "contract.state-change", _wsSession, new
+            recorder.RecordControl(conn, "contract.state-change", _wsSession, new
             {
                 contractId = current.ContractId,
                 name = current.ContractName,

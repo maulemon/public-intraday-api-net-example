@@ -28,6 +28,7 @@
     <!-- Shell client for the file-based control API, installed into the control folder at startup -->
     <EmbeddedResource Include="tools\bapi.sh" LogicalName="bapi.sh" />
     <EmbeddedResource Include="tools\session_report.py" LogicalName="session_report.py" />
+    <EmbeddedResource Include="tools\extract_evidence.py" LogicalName="extract_evidence.py" />
     <EmbeddedResource Include="AGENTS.md" LogicalName="README.md" />
   </ItemGroup>
 

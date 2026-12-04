@@ -2,16 +2,18 @@ using System.Diagnostics;
 using System.IdentityModel.Tokens.Jwt;
 using System.Net.WebSockets;
 using Google.Protobuf;
+using Google.Protobuf.Reflection;
 using NPS.ID.PublicApi.BinaryApiClient.Cli;
 using NPS.ID.PublicApi.BinaryApiClient.Recording;
 
 namespace NPS.ID.PublicApi.BinaryApiClient.Connection;
 
 /// <summary>
-/// Shared WebSocket plumbing for the binary (protobuf) endpoints.
+/// Shared WebSocket plumbing for the binary (protobuf) endpoints, also reused by the STOMP recorder.
 /// Handles connect → receive loop → token refresh → reconnect with exponential back-off.
 /// Derived classes supply the URI, the frame parser/dispatcher and the token-refresh frame.
 /// Every frame and every lifecycle step (SSO, handshake, close, error, back-off) is recorded.
+/// Test hooks: read throttling (slow/pause), token error paths (refresh bad/skip) and raw frame injection.
 /// </summary>
 public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient, FrameRecorder recorder)
 {
@@ -27,7 +29,20 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     private volatile bool _held;
     private TaskCompletionSource _resumed = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    /// <summary>Short prefix used on every log line, e.g. "PMD" or "TRD".</summary>
+    // Read throttling (R-07): a delay before every read, or a one-off pause.
+    private volatile int _slowMs;
+    private long _pauseUntilTicks;
+
+    // Token handling (R-08). The refresh loop reschedules whenever the token changes.
+    private volatile string? _currentToken;
+    private volatile bool _skipNextRefresh;
+    private TaskCompletionSource _tokenChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    // Optional connections (PMD2, STOMP) are started and stopped at runtime.
+    private CancellationTokenSource? _runCts;
+    private Task? _runTask;
+
+    /// <summary>Short prefix used on every log line and as the recording <c>conn</c>, e.g. "PMD" or "TRD".</summary>
     public string LogPrefix { get; } = logPrefix;
 
     /// <summary>True while the WebSocket is open and frames can be sent.</summary>
@@ -35,6 +50,28 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
 
     /// <summary>Session id used in the URL of the current (or last) WebSocket.</summary>
     public string? WsSession => _wsSession;
+
+    /// <summary>Recording seq of the frame currently being handled.</summary>
+    protected long CurrentFrameSeq { get; set; }
+
+    /// <summary>Access token of the current WebSocket (the latest one sent).</summary>
+    protected string? CurrentToken => _currentToken;
+
+    /// <summary>Test-hook state, for <c>status</c>.</summary>
+    public object TestHooks
+    {
+        get
+        {
+            var until = Interlocked.Read(ref _pauseUntilTicks);
+            return new
+            {
+                slowMs = _slowMs,
+                pausedUntil = until > DateTime.UtcNow.Ticks ? new DateTime(until, DateTimeKind.Utc) : (DateTime?)null,
+                skipNextRefresh = _skipNextRefresh,
+                held = _held,
+            };
+        }
+    }
 
     // -------------------------------------------------------------------------
     // Abstract / virtual hooks
@@ -52,6 +89,13 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// <summary>Builds the ClientFrame carrying a refreshed access token.</summary>
     protected abstract IMessage BuildTokenRefreshFrame(string token);
 
+    /// <summary>Descriptor of this endpoint's ClientFrame (for the <c>send</c> command); null when not protobuf.</summary>
+    protected virtual MessageDescriptor? ClientFrameDescriptor => null;
+
+    /// <summary>Sends a token refresh. STOMP overrides this with its own command frame.</summary>
+    protected virtual Task<bool> SendTokenRefreshAsync(string token, CancellationToken ct) =>
+        SendAsync(BuildTokenRefreshFrame(token), ct);
+
     /// <summary>
     /// Optional extra loops to run for the lifetime of a connection (e.g. a heartbeat sender).
     /// The connection is torn down as soon as any returned task completes.
@@ -60,6 +104,42 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
 
     /// <summary>Called when a new WebSocket session is open, before any frame of it is processed.</summary>
     protected virtual void OnSessionStarted(string wsSession) { }
+
+    /// <summary>
+    /// Handles one complete WebSocket message. The default parses a protobuf ServerFrame, records it and calls
+    /// <see cref="OnFrameAsync"/>; text protocols (STOMP) override this.
+    /// </summary>
+    protected virtual async Task OnMessageAsync(byte[] raw, WebSocketMessageType messageType, int fragments, CancellationToken ct)
+    {
+        if (messageType != WebSocketMessageType.Binary)
+        {
+            // Not expected by the spec — keep it for analysis.
+            recorder.RecordControl(LogPrefix, "ws.text-frame", _wsSession,
+                new { bytes = raw.Length, text = System.Text.Encoding.UTF8.GetString(raw) });
+            return;
+        }
+
+        IMessage frame;
+        try
+        {
+            frame = FrameParser.ParseFrom(raw);
+        }
+        catch (InvalidProtocolBufferException ex)
+        {
+            LogError("PARSE", ex.Message);
+            recorder.RecordControl(LogPrefix, "frame.parse-error", _wsSession,
+                new { bytes = raw.Length, error = ex.Message, raw = Convert.ToBase64String(raw) });
+            return;
+        }
+
+        // A frame carries fields unknown to our schema when dropping them changes its size.
+        _discardingParser ??= FrameParser.WithDiscardUnknownFields(true);
+        var unknownFields = _discardingParser.ParseFrom(raw).CalculateSize() != frame.CalculateSize();
+
+        var evt = recorder.Record(LogPrefix, "in", frame, new FrameMeta(raw, fragments, _wsSession, unknownFields));
+        CurrentFrameSeq = evt.Seq;
+        await OnFrameAsync(frame, ct);
+    }
 
     /// <summary>The recorder shared by all connections.</summary>
     protected FrameRecorder Recorder => recorder;
@@ -113,6 +193,30 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         recorder.RecordControl(LogPrefix, "connection.stopped", _wsSession, new { attempts = _attempt });
     }
 
+    /// <summary>True while a connection started with <see cref="Start"/> is running.</summary>
+    public bool IsRunning => _runTask is { IsCompleted: false };
+
+    /// <summary>Starts the connection loop in the background (optional connections such as PMD2 and STOMP).</summary>
+    public bool Start(CancellationToken appCt)
+    {
+        if (IsRunning) return false;
+        _runCts = CancellationTokenSource.CreateLinkedTokenSource(appCt);
+        var token = _runCts.Token;
+        _runTask = Task.Run(() => RunAsync(token), CancellationToken.None);
+        return true;
+    }
+
+    /// <summary>Closes gracefully and stops a connection started with <see cref="Start"/> (no reconnect).</summary>
+    public async Task<bool> StopAsync()
+    {
+        if (!IsRunning) return false;
+        try { await CloseAsync("Client stop", CancellationToken.None); }
+        catch (Exception ex) when (ex is WebSocketException or InvalidOperationException) { /* stopping anyway */ }
+        await _runCts!.CancelAsync();
+        try { await _runTask!; } catch (OperationCanceledException) { }
+        return true;
+    }
+
     /// <summary>Gracefully closes the WebSocket (status 1000) if it is open.</summary>
     public async Task CloseAsync(string reason, CancellationToken ct)
     {
@@ -134,11 +238,13 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// abort   — drop the socket without a close handshake (simulates a network failure); reconnect after back-off.
     /// hold    — graceful close and stay disconnected until 'resume'.
     /// resume  — allow reconnecting after 'hold'.
-    /// refresh — fetch a new token and send a token refresh frame now.
+    /// refresh [bad|skip] — send a fresh token now; 'bad' sends an invalid token; 'skip' skips the next automatic refresh.
+    /// slow &lt;ms&gt; — wait this long before reading each frame (0 = off), so the server's send queue fills.
+    /// pause &lt;s&gt; — stop reading for this many seconds, once.
     /// </summary>
-    public async Task<string> ControlAsync(string action, CancellationToken ct)
+    public async Task<string> ControlAsync(string action, string[] args, CancellationToken ct)
     {
-        recorder.RecordControl(LogPrefix, "client.action", _wsSession, new { action });
+        recorder.RecordControl(LogPrefix, "client.action", _wsSession, new { action, args });
 
         switch (action)
         {
@@ -165,12 +271,134 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
                 return "resuming";
 
             case "refresh":
-                var token = await AcquireTokenAsync("manual-refresh", ct);
-                return await SendAsync(BuildTokenRefreshFrame(token), ct) ? "token refresh sent" : "not connected";
+                switch (args.FirstOrDefault()?.ToLowerInvariant())
+                {
+                    case null:
+                    {
+                        var token = await AcquireTokenAsync("manual-refresh", ct);
+                        if (!await SendTokenRefreshAsync(token, ct)) return "not connected";
+                        SetCurrentToken(token);
+                        return "token refresh sent";
+                    }
+                    case "bad":
+                    {
+                        // JWT-shaped but invalid. Recorded as <redacted> like any token.
+                        var bad = $"invalid.{Convert.ToBase64String(Guid.NewGuid().ToByteArray()).TrimEnd('=')}.invalid";
+                        recorder.RecordControl(LogPrefix, "token.bad-refresh", _wsSession, new { length = bad.Length });
+                        return await SendTokenRefreshAsync(bad, ct) ? "invalid token refresh sent" : "not connected";
+                    }
+                    case "skip":
+                        _skipNextRefresh = true;
+                        return "the next automatic refresh will be skipped (token.refresh-skipped, then token.expired at validTo)";
+                    default:
+                        throw new ArgumentException("Usage: conn <pmd|trd|pmd2|stomp> refresh [bad|skip]");
+                }
+
+            case "slow":
+                if (args.Length != 1 || !int.TryParse(args[0], out var slowMs) || slowMs < 0)
+                    throw new ArgumentException("Usage: conn <pmd|trd|pmd2|stomp> slow <ms-per-frame> (0 = off)");
+                _slowMs = slowMs;
+                return slowMs == 0 ? "read throttling off" : $"reading at most one frame every {slowMs} ms";
+
+            case "pause":
+                if (args.Length != 1 || !double.TryParse(args[0], System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out var seconds) || seconds <= 0)
+                    throw new ArgumentException("Usage: conn <pmd|trd|pmd2|stomp> pause <seconds>");
+                Interlocked.Exchange(ref _pauseUntilTicks, DateTime.UtcNow.AddSeconds(seconds).Ticks);
+                return $"not reading for {seconds:0.###} s (takes effect before the next frame)";
 
             default:
-                throw new ArgumentException($"Unknown action '{action}'. Use close|abort|hold|resume|refresh.");
+                throw new ArgumentException($"Unknown action '{action}'. Use close|abort|hold|resume|refresh|slow|pause.");
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Raw injection (R-09)
+    // -------------------------------------------------------------------------
+
+    /// <summary>
+    /// <c>json</c> &lt;ClientFrame as protobuf JSON&gt; | <c>b64</c> &lt;base64 bytes&gt; | <c>text</c> &lt;text frame&gt; |
+    /// <c>size</c> &lt;n&gt; (a heartbeat frame padded with unknown field 999 to about n bytes).
+    /// </summary>
+    public async Task<string> InjectAsync(string mode, string argument, CancellationToken ct)
+    {
+        byte[] bytes;
+        var type = WebSocketMessageType.Binary;
+        switch (mode)
+        {
+            case "json":
+            {
+                var descriptor = ClientFrameDescriptor ?? throw new ArgumentException($"{LogPrefix} has no protobuf ClientFrame; use text.");
+                bytes = JsonParser.Default.Parse(argument, descriptor).ToByteArray();
+                break;
+            }
+            case "b64":
+                bytes = Convert.FromBase64String(argument);
+                break;
+            case "text":
+                bytes = System.Text.Encoding.UTF8.GetBytes(argument);
+                type = WebSocketMessageType.Text;
+                break;
+            case "size":
+                if (!int.TryParse(argument, out var size) || size < 16)
+                    throw new ArgumentException("Usage: send <conn> size <bytes, at least 16>");
+                bytes = PaddedFrame(size);
+                break;
+            default:
+                throw new ArgumentException("Usage: send <pmd|trd|pmd2|stomp> <json|b64|text|size> <argument>");
+        }
+
+        return await SendRawAsync(bytes, type, ct) ? $"sent {bytes.Length:N0} bytes ({type})" : "not connected";
+    }
+
+    /// <summary>An empty heartbeat ClientFrame plus unknown field 999 (length-delimited), about <paramref name="size"/> bytes.</summary>
+    private byte[] PaddedFrame(int size)
+    {
+        var heartbeat = ClientFrameDescriptor?.FindFieldByName("heartbeat")
+            ?? throw new ArgumentException($"{LogPrefix} has no protobuf ClientFrame.");
+        using var ms = new MemoryStream();
+        var output = new CodedOutputStream(ms);
+        output.WriteTag(heartbeat.FieldNumber, WireFormat.WireType.LengthDelimited);
+        output.WriteLength(0);
+        output.WriteTag(999, WireFormat.WireType.LengthDelimited);
+        output.WriteBytes(ByteString.CopyFrom(Enumerable.Repeat((byte)'x', Math.Max(0, size - 10)).ToArray()));
+        output.Flush();
+        return ms.ToArray();
+    }
+
+    /// <summary>
+    /// Sends bytes as-is. Recorded as a parsed <c>out</c> frame with <c>injected: true</c> when they parse as this
+    /// endpoint's ClientFrame, otherwise as a <c>ws.injected</c> ctl event with the bytes.
+    /// </summary>
+    public async Task<bool> SendRawAsync(byte[] bytes, WebSocketMessageType type, CancellationToken ct)
+    {
+        if (!await SendBytesAsync(bytes, type, ct)) return false;
+
+        IMessage? parsed = null;
+        var descriptor = ClientFrameDescriptor;
+        if (type == WebSocketMessageType.Binary && descriptor is not null)
+        {
+            try { parsed = descriptor.Parser.ParseFrom(bytes); }
+            catch (InvalidProtocolBufferException) { }
+        }
+
+        if (parsed is not null)
+        {
+            var unknown = descriptor!.Parser.WithDiscardUnknownFields(true).ParseFrom(bytes).CalculateSize() != parsed.CalculateSize();
+            recorder.Record(LogPrefix, "out", parsed, new FrameMeta(bytes, 1, _wsSession, unknown, Injected: true));
+        }
+        else
+        {
+            var evt = recorder.RecordControl(LogPrefix, "ws.injected", _wsSession, new
+            {
+                messageType = type.ToString(),
+                bytes = bytes.Length,
+                text = type == WebSocketMessageType.Text ? System.Text.Encoding.UTF8.GetString(bytes) : null,
+                raw = type == WebSocketMessageType.Binary ? Convert.ToBase64String(bytes) : null,
+            });
+            CommandCapture.Current?.AddSent(new SentFrame(evt.Seq, LogPrefix, "ws.injected", null));
+        }
+        return true;
     }
 
     // -------------------------------------------------------------------------
@@ -182,6 +410,15 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// </summary>
     protected async Task<bool> SendAsync(IMessage frame, CancellationToken ct)
     {
+        var bytes = frame.ToByteArray();
+        if (!await SendBytesAsync(bytes, WebSocketMessageType.Binary, ct)) return false;
+        recorder.Record(LogPrefix, "out", frame, new FrameMeta(bytes, 1, _wsSession));
+        return true;
+    }
+
+    /// <summary>Sends one WebSocket message without recording it. Returns false (and logs) when not connected.</summary>
+    protected async Task<bool> SendBytesAsync(byte[] bytes, WebSocketMessageType type, CancellationToken ct)
+    {
         var ws = _ws;
         if (ws is not { State: WebSocketState.Open })
         {
@@ -189,20 +426,16 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             return false;
         }
 
-        var bytes = frame.ToByteArray();
-
         // ClientWebSocket allows only one outstanding send; console, control API and heartbeat loops share it.
         await _sendLock.WaitAsync(ct);
         try
         {
-            await ws.SendAsync(bytes, WebSocketMessageType.Binary, endOfMessage: true, ct);
+            await ws.SendAsync(bytes, type, endOfMessage: true, ct);
         }
         finally
         {
             _sendLock.Release();
         }
-
-        recorder.Record(LogPrefix, "out", frame, new FrameMeta(bytes, 1, _wsSession));
         return true;
     }
 
@@ -257,6 +490,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         _attempt++;
         _wsSession = sessionId;
         _closeSentByClient = false;
+        _currentToken = token;
 
         using var webSocket = new ClientWebSocket();
         webSocket.Options.SetRequestHeader("Authorization", $"Bearer {token}");
@@ -312,7 +546,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
 
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var receiveTask = ReceiveLoopAsync(webSocket, linkedCts.Token);
-        var refreshTask = TokenRefreshLoopAsync(token, linkedCts.Token);
+        var refreshTask = TokenRefreshLoopAsync(linkedCts.Token);
         var tasks = new List<Task> { receiveTask, refreshTask };
         tasks.AddRange(StartConnectionLoops(linkedCts.Token));
 
@@ -345,24 +579,52 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     // Token refresh loop
     // -------------------------------------------------------------------------
 
-    private async Task TokenRefreshLoopAsync(string initialToken, CancellationToken ct)
+    private void SetCurrentToken(string token)
     {
-        var currentToken = initialToken;
+        _currentToken = token;
+        var changed = _tokenChanged;
+        _tokenChanged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        changed.TrySetResult();
+    }
 
+    private async Task TokenRefreshLoopAsync(CancellationToken ct)
+    {
         while (!ct.IsCancellationRequested)
         {
-            var delay = GetTimeUntilRefresh(currentToken);
+            var token = _currentToken!;
+            var changed = _tokenChanged.Task;
+            var delay = GetTimeUntilRefresh(token);
             if (delay < TimeSpan.Zero) delay = TimeSpan.Zero;
 
             Log("TOKEN", $"Next refresh in {delay.TotalMinutes:0.#} min");
-            await Task.Delay(delay, ct);
+            await Task.WhenAny(Task.Delay(delay, ct), changed);
+            ct.ThrowIfCancellationRequested();
+            if (changed.IsCompleted) continue; // a manual refresh replaced the token: reschedule
+
+            if (_skipNextRefresh)
+            {
+                _skipNextRefresh = false;
+                var validTo = new JwtSecurityTokenHandler().ReadJwtToken(token).ValidTo;
+                Log("TOKEN", $"Automatic refresh skipped; the token expires at {validTo:HH:mm:ss}Z");
+                recorder.RecordControl(LogPrefix, "token.refresh-skipped", _wsSession, new { validTo });
+
+                var untilExpiry = validTo - DateTime.UtcNow;
+                if (untilExpiry > TimeSpan.Zero) await Task.WhenAny(Task.Delay(untilExpiry, ct), changed);
+                ct.ThrowIfCancellationRequested();
+                if (changed.IsCompleted) continue;
+
+                recorder.RecordControl(LogPrefix, "token.expired", _wsSession, new { validTo, connected = IsConnected });
+                Log("TOKEN", "Token expired on an open socket; no automatic refresh until 'conn … refresh'.");
+                await changed.WaitAsync(ct);
+                continue;
+            }
 
             try
             {
                 Log("TOKEN", "Refreshing token...");
                 var newToken = await AcquireTokenAsync("refresh", ct);
-                await SendAsync(BuildTokenRefreshFrame(newToken), ct);
-                currentToken = newToken;
+                await SendTokenRefreshAsync(newToken, ct);
+                SetCurrentToken(newToken);
                 Log("TOKEN", "Token refreshed successfully");
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -392,10 +654,11 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     {
         var buffer = new byte[64 * 1024];
         using var message = new MemoryStream();
-        _discardingParser ??= FrameParser.WithDiscardUnknownFields(true);
 
         while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
         {
+            await ThrottleAsync(ct);
+
             message.SetLength(0);
             WebSocketReceiveResult result;
             var fragments = 0;
@@ -424,35 +687,26 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             }
             while (!result.EndOfMessage);
 
-            var raw = message.ToArray();
-
-            if (result.MessageType != WebSocketMessageType.Binary)
-            {
-                // Not expected by the spec — keep it for analysis.
-                recorder.RecordControl(LogPrefix, "ws.text-frame", _wsSession,
-                    new { bytes = raw.Length, text = System.Text.Encoding.UTF8.GetString(raw) });
-                continue;
-            }
-
-            IMessage frame;
-            try
-            {
-                frame = FrameParser.ParseFrom(raw);
-            }
-            catch (InvalidProtocolBufferException ex)
-            {
-                LogError("PARSE", ex.Message);
-                recorder.RecordControl(LogPrefix, "frame.parse-error", _wsSession,
-                    new { bytes = raw.Length, error = ex.Message, raw = Convert.ToBase64String(raw) });
-                continue;
-            }
-
-            // A frame carries fields unknown to our schema when dropping them changes its size.
-            var unknownFields = _discardingParser.ParseFrom(raw).CalculateSize() != frame.CalculateSize();
-
-            recorder.Record(LogPrefix, "in", frame, new FrameMeta(raw, fragments, _wsSession, unknownFields));
-            await OnFrameAsync(frame, ct);
+            await OnMessageAsync(message.ToArray(), result.MessageType, fragments, ct);
         }
+    }
+
+    /// <summary>Applies 'conn … pause' and 'conn … slow' before the next read (R-07).</summary>
+    private async Task ThrottleAsync(CancellationToken ct)
+    {
+        var until = Interlocked.Read(ref _pauseUntilTicks);
+        var now = DateTime.UtcNow.Ticks;
+        if (until > now)
+        {
+            var sw = Stopwatch.StartNew();
+            recorder.RecordControl(LogPrefix, "receive.paused", _wsSession, new { until = new DateTime(until, DateTimeKind.Utc) });
+            await Task.Delay(TimeSpan.FromTicks(until - now), ct);
+            Interlocked.CompareExchange(ref _pauseUntilTicks, 0, until);
+            recorder.RecordControl(LogPrefix, "receive.resumed", _wsSession, new { pausedMs = sw.ElapsedMilliseconds });
+        }
+
+        var slow = _slowMs;
+        if (slow > 0) await Task.Delay(slow, ct);
     }
 
     // -------------------------------------------------------------------------

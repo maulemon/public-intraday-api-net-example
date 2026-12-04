@@ -1,0 +1,258 @@
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Google.Protobuf;
+using NPS.ID.PublicApi.BinaryApiClient.Connection;
+using NPS.ID.PublicApi.BinaryApiClient.Recording;
+
+namespace NPS.ID.PublicApi.BinaryApiClient.Stomp;
+
+/// <summary>
+/// Market-data-only client for the legacy STOMP (JSON over SockJS) PMD API, recorded with the same event model as
+/// BPMD (<c>conn</c> STOMP) so the two can be compared side by side (R-11). It never trades.
+/// <para>SockJS framing: the server sends <c>o</c> (open), <c>h</c> (heartbeat), <c>a["…"]</c> (STOMP frames),
+/// <c>c[code,"reason"]</c> (close). Client frames are JSON arrays of STOMP frame strings.</para>
+/// <para>Recorded frame types: <c>connected</c>, <c>error</c>, <c>heartbeat</c>, <c>receipt</c>, and for
+/// MESSAGE the topic name (e.g. <c>localview</c>, <c>contracts</c>, <c>deliveryAreas</c>). Out: <c>connect</c>,
+/// <c>subscribe</c>, <c>unsubscribe</c>, <c>send</c>. The <c>frame</c> is <c>{command, headers, body}</c>; JSON bodies
+/// are parsed.</para>
+/// </summary>
+public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClient, FrameRecorder recorder)
+    : WebSocketConnection("STOMP", ssoClient, recorder)
+{
+    private const string AuthHeader = "X-AUTH-TOKEN";
+    private const string Redacted = "<redacted>";
+
+    private readonly Lock _lock = new();
+    private readonly Dictionary<string, string> _subscriptions = new(); // id -> destination
+    private int _nextId;
+    private volatile bool _stompConnected;
+
+    public bool StompConnected => IsConnected && _stompConnected;
+
+    public IReadOnlyDictionary<string, string> Subscriptions
+    {
+        get { lock (_lock) return new Dictionary<string, string>(_subscriptions); }
+    }
+
+    // -------------------------------------------------------------------------
+    // Connection hooks
+    // -------------------------------------------------------------------------
+
+    protected override Uri BuildUri(string sessionId, bool isReconnect)
+    {
+        var serverId = Random.Shared.Next(0, 999).ToString("000");
+        return new Uri($"{settings.Stomp.Host.TrimEnd('/')}/{serverId}/{sessionId}/websocket");
+    }
+
+    protected override MessageParser FrameParser => Google.Protobuf.WellKnownTypes.Empty.Parser; // unused
+
+    protected override IMessage BuildTokenRefreshFrame(string token) =>
+        throw new NotSupportedException("STOMP sends token refreshes as a SEND command.");
+
+    protected override Task OnFrameAsync(IMessage frame, CancellationToken ct) => Task.CompletedTask; // unused
+
+    protected override void OnSessionStarted(string wsSession)
+    {
+        _stompConnected = false;
+        // Server-side subscriptions die with the socket; like BPMD, nothing is re-subscribed automatically.
+        lock (_lock) _subscriptions.Clear();
+    }
+
+    protected override IEnumerable<Task> StartConnectionLoops(CancellationToken ct)
+    {
+        if (settings.Stomp.HeartbeatOutgoingMs > 0)
+            yield return HeartbeatLoopAsync(ct);
+    }
+
+    private async Task HeartbeatLoopAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(settings.Stomp.HeartbeatOutgoingMs));
+        while (await timer.WaitForNextTickAsync(ct))
+        {
+            if (!IsConnected) return;
+            if (_stompConnected) await SendBytesAsync("[\"\\n\"]"u8.ToArray(), WebSocketMessageType.Text, ct); // not recorded (1/s)
+        }
+    }
+
+    protected override async Task<bool> SendTokenRefreshAsync(string token, CancellationToken ct)
+    {
+        var body = JsonSerializer.Serialize(new { type = "TOKEN_REFRESH", oldToken = CurrentToken, newToken = token });
+        return await SendStompAsync("SEND",
+            [("destination", $"/{settings.Stomp.Version}/command"), ("content-type", "application/json;charset=UTF-8")],
+            body, recordedBody: "{\"type\":\"TOKEN_REFRESH\",\"oldToken\":\"<redacted>\",\"newToken\":\"<redacted>\"}", ct);
+    }
+
+    // -------------------------------------------------------------------------
+    // Receiving (SockJS + STOMP)
+    // -------------------------------------------------------------------------
+
+    protected override async Task OnMessageAsync(byte[] raw, WebSocketMessageType messageType, int fragments, CancellationToken ct)
+    {
+        var text = Encoding.UTF8.GetString(raw);
+        if (text.Length == 0) return;
+
+        switch (text[0])
+        {
+            case 'o':
+                Recorder.RecordControl(LogPrefix, "sockjs.open", WsSession, new { });
+                await SendStompAsync("CONNECT",
+                    [("accept-version", "1.2,1.1,1.0"), (AuthHeader, CurrentToken ?? ""), ("heart-beat", $"0,{settings.Stomp.HeartbeatOutgoingMs}")],
+                    null, null, ct);
+                return;
+
+            case 'h':
+                Recorder.RecordCustomFrame(LogPrefix, "in", "heartbeat", WsSession, raw.Length, fragments, "{\"sockjs\":\"h\"}");
+                return;
+
+            case 'c':
+                Recorder.RecordControl(LogPrefix, "sockjs.close", WsSession, new { text });
+                Log("CLOSE", $"SockJS close {text}");
+                return;
+
+            case 'a':
+                string[]? frames;
+                try { frames = JsonSerializer.Deserialize<string[]>(text.AsSpan(1)); }
+                catch (JsonException ex)
+                {
+                    Recorder.RecordControl(LogPrefix, "frame.parse-error", WsSession, new { bytes = raw.Length, error = ex.Message, text });
+                    return;
+                }
+                foreach (var f in frames ?? []) HandleStompFrame(f, raw.Length, fragments, frames!.Length);
+                return;
+
+            default:
+                Recorder.RecordControl(LogPrefix, "ws.text-frame", WsSession, new { bytes = raw.Length, text });
+                return;
+        }
+    }
+
+    private void HandleStompFrame(string frameText, int wsBytes, int fragments, int framesInMessage)
+    {
+        var (command, headers, body) = Parse(frameText);
+        var type = command switch
+        {
+            "MESSAGE" => TopicType(headers.GetValueOrDefault("destination")),
+            "CONNECTED" => "connected",
+            "ERROR" => "error",
+            "RECEIPT" => "receipt",
+            _ => command.ToLowerInvariant(),
+        };
+
+        var payload = new JsonObject
+        {
+            ["command"] = command,
+            ["headers"] = new JsonObject(headers.Select(h => KeyValuePair.Create(h.Key, (JsonNode?)JsonValue.Create(h.Value)))),
+            ["body"] = ParseBody(body),
+        };
+        if (framesInMessage > 1) payload["framesInMessage"] = framesInMessage;
+
+        var bytes = framesInMessage == 1 ? wsBytes : Encoding.UTF8.GetByteCount(frameText);
+        var evt = Recorder.RecordCustomFrame(LogPrefix, "in", type, WsSession, bytes, fragments, payload.ToJsonString());
+        CurrentFrameSeq = evt.Seq;
+
+        switch (command)
+        {
+            case "CONNECTED":
+                _stompConnected = true;
+                Log("CONNECTED", $"version={headers.GetValueOrDefault("version")} heart-beat={headers.GetValueOrDefault("heart-beat")}");
+                break;
+            case "ERROR":
+                LogError("ERROR", headers.GetValueOrDefault("message") ?? body);
+                break;
+        }
+    }
+
+    /// <summary>Topic name from a destination such as /user/&lt;u&gt;/v1/streaming/localview/8 → "localview".</summary>
+    private static string TopicType(string? destination)
+    {
+        if (destination is null) return "message";
+        var parts = destination.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var i = Array.FindIndex(parts, p => p is "streaming" or "conflated");
+        if (i >= 0 && i + 1 < parts.Length) return parts[i + 1];
+        var v = Array.FindIndex(parts, p => p.Length > 1 && p[0] == 'v' && char.IsDigit(p[1]));
+        return v >= 0 && v + 1 < parts.Length ? parts[v + 1] : parts.LastOrDefault() ?? "message";
+    }
+
+    private static JsonNode? ParseBody(string body)
+    {
+        if (body.Length == 0) return null;
+        try { return JsonNode.Parse(body); }
+        catch (JsonException) { return JsonValue.Create(body); }
+    }
+
+    private static (string Command, Dictionary<string, string> Headers, string Body) Parse(string frame)
+    {
+        var end = frame.IndexOf('\0');
+        if (end >= 0) frame = frame[..end];
+        var split = frame.IndexOf("\n\n", StringComparison.Ordinal);
+        var head = split >= 0 ? frame[..split] : frame;
+        var body = split >= 0 ? frame[(split + 2)..] : "";
+
+        var lines = head.Replace("\r", "").Split('\n');
+        var headers = new Dictionary<string, string>();
+        foreach (var line in lines.Skip(1))
+        {
+            var colon = line.IndexOf(':');
+            if (colon > 0) headers.TryAdd(line[..colon], line[(colon + 1)..]); // STOMP: first occurrence wins
+        }
+        return (lines[0].Trim(), headers, body);
+    }
+
+    // -------------------------------------------------------------------------
+    // Sending
+    // -------------------------------------------------------------------------
+
+    /// <summary>Destination for a topic such as <c>streaming/localview/8</c>: /user/&lt;user&gt;/&lt;version&gt;/&lt;topic&gt;.</summary>
+    public string Destination(string topic) =>
+        topic.StartsWith('/') ? topic : $"/user/{settings.Username}/{settings.Stomp.Version}/{topic.Trim('/')}";
+
+    public async Task<string> SubscribeAsync(string topic, CancellationToken ct)
+    {
+        if (!StompConnected) return "not connected (STOMP CONNECTED not received yet)";
+        var id = $"sub-{Interlocked.Increment(ref _nextId)}";
+        var destination = Destination(topic);
+        if (!await SendStompAsync("SUBSCRIBE", [("destination", destination), ("id", id)], null, null, ct)) return "not connected";
+        lock (_lock) _subscriptions[id] = destination;
+        Log("SUB", $"{id} {Recorder.Redactor.Scrub(destination)}");
+        return id;
+    }
+
+    public async Task<string> UnsubscribeAsync(string idOrTopic, CancellationToken ct)
+    {
+        string? id;
+        lock (_lock)
+        {
+            id = _subscriptions.ContainsKey(idOrTopic)
+                ? idOrTopic
+                : _subscriptions.FirstOrDefault(s => s.Value == Destination(idOrTopic)).Key;
+        }
+        if (id is null) return $"no subscription '{idOrTopic}' (use 'stomp subs')";
+        if (!await SendStompAsync("UNSUBSCRIBE", [("id", id)], null, null, ct)) return "not connected";
+        lock (_lock) _subscriptions.Remove(id);
+        return $"unsubscribed {id}";
+    }
+
+    private async Task<bool> SendStompAsync(string command, (string Key, string Value)[] headers, string? body,
+        string? recordedBody, CancellationToken ct)
+    {
+        var sb = new StringBuilder(command).Append('\n');
+        foreach (var (k, v) in headers) sb.Append(k).Append(':').Append(v).Append('\n');
+        if (body is not null) sb.Append("content-length:").Append(Encoding.UTF8.GetByteCount(body)).Append('\n');
+        sb.Append('\n').Append(body).Append('\0');
+
+        var wire = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new[] { sb.ToString() }));
+        if (!await SendBytesAsync(wire, WebSocketMessageType.Text, ct)) return false;
+
+        var payload = new JsonObject
+        {
+            ["command"] = command,
+            ["headers"] = new JsonObject(headers.Select(h =>
+                KeyValuePair.Create(h.Key, (JsonNode?)JsonValue.Create(h.Key == AuthHeader ? Redacted : h.Value)))),
+            ["body"] = recordedBody is not null ? ParseBody(recordedBody) : body is null ? null : ParseBody(body),
+        };
+        Recorder.RecordCustomFrame(LogPrefix, "out", command.ToLowerInvariant(), WsSession, wire.Length, 1, payload.ToJsonString());
+        return true;
+    }
+}

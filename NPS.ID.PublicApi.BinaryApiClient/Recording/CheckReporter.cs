@@ -21,7 +21,13 @@ public sealed class CheckReporter(FrameRecorder recorder, string conn)
     /// <param name="area">Check area, e.g. "localview" → event type <c>check.localview</c>.</param>
     /// <param name="kind">Finding kind, e.g. "revision-gap".</param>
     /// <param name="details">Anonymous object with the specifics; serialised into <c>data</c>.</param>
-    public void Report(string area, string kind, string? wsSession, object details)
+    public void Report(string area, string kind, string? wsSession, object details) =>
+        Report(area, kind, wsSession, details, emit: true);
+
+    /// <summary>Counts a finding without recording it as an event (expected noise, e.g. crossed custom blocks).</summary>
+    public void Count(string area, string kind) => Report(area, kind, null, null!, emit: false);
+
+    private void Report(string area, string kind, string? wsSession, object details, bool emit)
     {
         long n;
         lock (_lock)
@@ -31,9 +37,17 @@ public sealed class CheckReporter(FrameRecorder recorder, string conn)
             _total[key] = _total.GetValueOrDefault(key) + 1;
         }
 
-        if (n <= EmitLimit)
+        if (emit && n <= EmitLimit)
             recorder.RecordControl(conn, $"check.{area}", wsSession,
                 new { kind, occurrence = n, suppressedAfter = EmitLimit, details });
+    }
+
+    /// <summary>Count of a check (<c>area.kind</c>) in the current WebSocket session.</summary>
+    public long SessionCount(string check)
+    {
+        var dot = check.IndexOf('.');
+        if (dot <= 0) return 0;
+        lock (_lock) return _session.GetValueOrDefault((check[..dot], check[(dot + 1)..]));
     }
 
     /// <summary>Counts per check, for the current WebSocket session and since start.</summary>

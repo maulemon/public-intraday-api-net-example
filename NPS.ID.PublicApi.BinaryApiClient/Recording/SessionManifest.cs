@@ -55,12 +55,14 @@ public static class SessionManifest
                 pmd = settings.Pmd,
                 trading = settings.Trading,
                 settings.SsoUrl,
-                settings.Username,
+                username = settings.Recording.Redact ? Redactor.UsernamePlaceholder : settings.Username,
                 settings.ClientId,
                 password = "<redacted>",
                 clientSecret = "<redacted>",
                 settings.Recording,
                 settings.Control,
+                settings.Guards,
+                stomp = settings.Stomp,
             },
             schema = new
             {
@@ -69,10 +71,12 @@ public static class SessionManifest
             },
             files = new
             {
-                pmd = "pmd.ndjson",
-                trading = "trd.ndjson",
+                pattern = settings.Recording.RotateMinutes > 0
+                    ? "<conn>-NNNN.ndjson[.gz] per connection (pmd, trd, pmd2, stomp), one segment per rotation"
+                    : "<conn>.ndjson per connection (pmd, trd, pmd2, stomp)",
                 console = "console.log",
                 schema = "schema/",
+                exports = "exports/ (export-replay)",
             },
         };
 

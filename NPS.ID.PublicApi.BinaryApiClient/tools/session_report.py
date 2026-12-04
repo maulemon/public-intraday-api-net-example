@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Summarise a recorded Binary API session folder as a markdown dataflow report.
 
-Usage:  python session_report.py <session-dir> [--conn PMD|TRD] [--timeline-limit N] > report.md
+Usage:  python session_report.py <session-dir> [--conn PMD|TRD|PMD2|STOMP] [--timeline-limit N] [--npq] > report.md
 
 Sections: session manifest, connection/flow timeline (lifecycle events, markers, subscribe/unsubscribe,
 connected/error frames), frame statistics, subscription responses (latency to first frame, snapshot burst),
 heartbeat cadence, local view, contracts (lifecycle transitions), consistency checks.
-Standard library only.
+--npq adds "NPQ facts": the observations behind each Nord Pool question (NP-QUESTIONS.md), computed from this
+session, to set next to NP's e-mail replies. Reads plain, rotated and gzipped files. Standard library only.
 """
 import argparse
+import gzip
 import json
 import re
 import statistics
@@ -31,13 +33,20 @@ def parse_ts(ts: str) -> datetime:
     return datetime.fromisoformat(m.group(1) + frac + tz)
 
 
+FILE_RE = re.compile(r"^(pmd|trd|pmd2|stomp)(-\d+)?\.ndjson(\.gz)?$")
+
+
+def session_files(session: Path):
+    """Connection files: <conn>.ndjson, or rotated <conn>-NNNN.ndjson[.gz]."""
+    return sorted(p for p in session.iterdir() if FILE_RE.match(p.name))
+
+
 def load(session: Path, conn_filter):
     events = {}
-    for name in ("pmd.ndjson", "trd.ndjson"):
-        path = session / name
-        if not path.exists():
-            continue
-        with path.open(encoding="utf-8") as f:
+    for path in session_files(session):
+        opener = (lambda p: gzip.open(p, "rt", encoding="utf-8")) if path.suffix == ".gz" \
+            else (lambda p: p.open(encoding="utf-8"))
+        with opener(path) as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -329,11 +338,216 @@ def section_checks(events):
     return out + [""]
 
 
+def section_npq(events):
+    """Facts per Nord Pool question, computed from this session (R-20)."""
+    rows = []
+
+    def add(npq, fact, value, evidence=""):
+        rows.append((npq, fact, value, evidence))
+
+    pmd = [e for e in events if e["conn"] in ("PMD", "PMD2")]
+    frames_in = [e for e in pmd if e["dir"] == "in"]
+
+    # NPQ2 / NPQ5: snapshot frames per subscribe, and snapshots not directly answering a subscribe.
+    bursts, unsolicited, last_target_state = [], [], {}
+    for e in pmd:
+        key = (e["conn"], e.get("wsSession"))
+        if e["dir"] == "out" and e["type"] == "subscribe":
+            target, args = target_of(e)
+            areas = args.get("deliveryAreas") if isinstance(args, dict) else None
+            for a in (areas or [None]):
+                last_target_state[(key, target, a)] = "subscribed"
+            continue
+        if e["dir"] != "in" or e["type"] not in ("contract", "local_view"):
+            continue
+        p = payload(e)
+        area = p.get("deliveryAreaId") if e["type"] == "local_view" else None
+        k = (key, e["type"], area)
+        state = last_target_state.get(k)
+        if p.get("isSnapshot"):
+            if state == "subscribed":
+                bursts.append([e])
+                last_target_state[k] = ("burst", len(bursts) - 1)
+            elif isinstance(state, tuple) and state[0] == "burst":
+                bursts[state[1]].append(e)
+            else:
+                unsolicited.append(e)
+        else:
+            last_target_state[k] = "streaming"
+    single = sum(1 for b in bursts if len(b) == 1)
+    add("NPQ2", "snapshot bursts answered with exactly one frame", f"{single}/{len(bursts)}",
+        ", ".join(f"seq {b[0]['seq']} ({len(b)} frames)" for b in bursts if len(b) != 1)[:200] or
+        (f"first seq {bursts[0][0]['seq']}" if bursts else ""))
+    add("NPQ5", "snapshot frames not directly after a subscribe (mid-stream)", len(unsolicited),
+        ", ".join(str(e["seq"]) for e in unsolicited[:10]))
+
+    # NPQ8: revisions per (conn, wsSession, area, market, contract).
+    rev, ok, gaps, back, max_orders = {}, 0, [], [], 0
+    for e in frames_in:
+        if e["type"] != "local_view":
+            continue
+        p = payload(e)
+        for lv in p.get("localViews", []):
+            k = (e["conn"], e.get("wsSession"), p.get("deliveryAreaId"), lv.get("marketType"), lv.get("contractId"))
+            r = int(lv.get("revisionNo", 0))
+            if not p.get("isSnapshot") and k in rev:
+                if r == rev[k] + 1:
+                    ok += 1
+                elif r > rev[k] + 1:
+                    gaps.append(e["seq"])
+                else:
+                    back.append(e["seq"])
+                max_orders = max(max_orders, len(lv.get("buyOrders", [])) + len(lv.get("sellOrders", [])))
+            rev[k] = r
+    add("NPQ8", "delta books with revision +1 / gap / not increasing", f"{ok:,} / {len(gaps)} / {len(back)}",
+        f"first gap seq {gaps[0]}" if gaps else (f"first non-increasing seq {back[0]}" if back else ""))
+    add("NPQ8", "max orders in one delta book", max_orders)
+
+    # NPQ10: created_at_ms = 0, by market type; NPQ19: empty books in snapshots.
+    zero, total_orders, empty, snap_books = Counter(), Counter(), 0, 0
+    first_zero = None
+    for e in frames_in:
+        if e["type"] != "local_view":
+            continue
+        p = payload(e)
+        for lv in p.get("localViews", []):
+            orders = lv.get("buyOrders", []) + lv.get("sellOrders", [])
+            if p.get("isSnapshot"):
+                snap_books += 1
+                empty += 0 if orders else 1
+            for o in orders:
+                m = lv.get("marketType")
+                total_orders[m] += 1
+                if int(o.get("createdAtMs", 0)) == 0:
+                    zero[m] += 1
+                    first_zero = first_zero or e["seq"]
+    add("NPQ10", "orders with created_at_ms = 0, per market type",
+        ", ".join(f"{m}: {zero[m]:,}/{n:,}" for m, n in total_orders.items()) or "no orders",
+        f"first seq {first_zero}" if first_zero else "")
+    add("NPQ19", "empty books in snapshots", f"{empty:,}/{snap_books:,}" + (f" ({empty / snap_books:.0%})" if snap_books else ""))
+
+    # NPQ11 / NPQ12: contracts.
+    updated_zero, markets, n11 = 0, Counter(), set()
+    for e in frames_in:
+        if e["type"] != "contract":
+            continue
+        p = payload(e)
+        for c in p.get("contracts", []):
+            if int(c.get("updatedAtMs", 0)) == 0:
+                updated_zero += 1
+            if p.get("isSnapshot"):
+                markets[(c.get("marketId"), c.get("marketType"))] += 1
+            if c.get("marketId") == "N_11":
+                n11.add(c.get("contractId"))
+    add("NPQ11", "contract rows with updated_at_ms = 0", updated_zero)
+    add("NPQ12", "distinct N_11 contracts seen", len(n11))
+    add("NPQ12", "snapshot contract rows per (marketId, marketType)",
+        ", ".join(f"{k[0]}/{k[1]}: {v:,}" for k, v in sorted(markets.items(), key=str)) or "-")
+
+    # NPQ13 / NPQ15: unknown fields and unknown enum values (written as numbers).
+    unknown = [e for e in events if e.get("unknownFields")]
+    add("NPQ13/15", "frames with fields not in our .proto", len(unknown),
+        ", ".join(f"{e['conn']} {e['type']} seq {e['seq']}" for e in unknown[:5]))
+    numeric_enums = 0
+    for e in frames_in:
+        if e["type"] == "contract":
+            for c in payload(e).get("contracts", []):
+                numeric_enums += sum(1 for f in ("productType", "marketType") if isinstance(c.get(f), int))
+                numeric_enums += sum(1 for s in c.get("deliveryAreaStates", []) if isinstance(s.get("state"), int))
+    add("NPQ15", "unknown enum values in contract frames", numeric_enums)
+
+    # NPQ16: error texts.
+    errors = Counter(payload(e).get("message", json.dumps(payload(e))) for e in events if e["dir"] == "in" and e["type"] == "error")
+    add("NPQ16", "error frames (text × count)", "; ".join(f"'{t}' × {n}" for t, n in errors.most_common(5)) or "none")
+
+    # NPQ17 / NPQ18: check findings.
+    checks = Counter(f"{e['type'][6:]}.{e['data'].get('kind')}" for e in events if e["type"].startswith("check."))
+    gaps_ms = [e["data"]["details"].get("gapMs") for e in events
+               if e["type"] == "check.cross" and e["data"].get("kind") == "book-before-contract"]
+    add("NPQ17", "books before their contract (recorded) / median gap ms",
+        f"{checks.get('cross.book-before-contract', 0)} / {statistics.median(gaps_ms) if gaps_ms else '-'}",
+        f"unknown-contract (never arrived): {checks.get('localview.unknown-contract', 0)}")
+    add("NPQ18", "crossed predefined books (recorded findings)", checks.get("localview.crossed-book", 0),
+        "custom blocks are counted only: see 'bapi.sh checks' (localview.crossed-book-custom-block)")
+
+    # NPQ20: identical delta sets per minute, each area vs the area with most deltas.
+    sig = defaultdict(set)
+    per_area = Counter()
+    for e in frames_in:
+        if e["type"] != "local_view" or payload(e).get("isSnapshot"):
+            continue
+        p = payload(e)
+        a = p.get("deliveryAreaId")
+        per_area[a] += 1
+        for lv in p.get("localViews", []):
+            sig[(e["ts"][:16], a)].add((lv.get("marketType"), lv.get("contractId"), tuple(
+                (o.get("orderId"), o.get("price"), o.get("quantity")) for o in lv.get("buyOrders", []) + lv.get("sellOrders", []))))
+    if len(per_area) > 1:
+        ref = per_area.most_common(1)[0][0]
+        minutes = sorted({m for m, _ in sig})[1:-1] or sorted({m for m, _ in sig})
+        same = {a: sum(1 for m in minutes if sig.get((m, a)) == sig.get((m, ref))) for a in per_area if a != ref}
+        add("NPQ20", f"minutes with identical delta sets vs area {ref}",
+            ", ".join(f"{a}: {n}/{len(minutes)}" for a, n in sorted(same.items(), key=lambda kv: str(kv[0]))))
+
+    # NPQ21: anything after an unsubscribe / token_refresh (within 5 s, same connection).
+    def followers(kind):
+        out = []
+        for i, e in enumerate(events):
+            if e["dir"] != "out" or e["type"] != kind:
+                continue
+            n = 0
+            for f in events[i + 1:]:
+                if (f["_t"] - e["_t"]).total_seconds() >= 5:
+                    break
+                n += f["conn"] == e["conn"] and f["dir"] == "in" and f["type"] == "error"
+            out.append((e["seq"], n))
+        return out
+    unsubs, refreshes = followers("unsubscribe"), followers("token_refresh")
+    add("NPQ21", "unsubscribe frames / with an error within 5 s", f"{len(unsubs)} / {sum(1 for _, n in unsubs if n)}")
+    bad = [e["seq"] for e in events if e["type"] == "token.bad-refresh"]
+    add("NPQ21", "token_refresh frames / with an error within 5 s", f"{len(refreshes)} / {sum(1 for _, n in refreshes if n)}",
+        f"invalid-token refreshes sent at seq {bad}" if bad else "no invalid-token refresh sent (conn … refresh bad)")
+    closes = [e for e in events if e["type"] == "ws.close" and (e.get("data") or {}).get("initiator") == "server"]
+    add("NPQ21/24", "server-initiated closes (status, text)",
+        "; ".join(f"{e['conn']} seq {e['seq']}: {e['data'].get('status')} '{e['data'].get('description')}'" for e in closes[:5]) or "none")
+
+    # NPQ14: second session with the same user.
+    pmd2 = [e for e in events if e["conn"] == "PMD2"]
+    if pmd2:
+        opens = [e for e in events if e["type"] == "ws.open" and e["conn"] in ("PMD", "PMD2")]
+        add("NPQ14", "PMD/PMD2 sessions opened", ", ".join(f"{e['conn']} {short(e.get('wsSession'))} seq {e['seq']}" for e in opens[:6]))
+
+    # NPQ1: STOMP side by side.
+    stomp_ids = set()
+    for e in events:
+        if e["conn"] == "STOMP" and e["dir"] == "in" and e["type"] == "contracts":
+            body = (e.get("frame") or {}).get("body")
+            for c in (body if isinstance(body, list) else [body] if isinstance(body, dict) else []):
+                if isinstance(c, dict) and c.get("contractId"):
+                    stomp_ids.add(str(c["contractId"]))
+    if stomp_ids:
+        bpmd_ids = set()
+        for e in frames_in:
+            if e["type"] == "contract":
+                for c in payload(e).get("contracts", []):
+                    bpmd_ids.add(("NX_" if c.get("marketType") == "MARKET_TYPE_XBID" else "NI_") + str(c.get("contractId")))
+        add("NPQ1", "STOMP contract ids / found in BPMD via NI_/NX_ mapping / BPMD-only",
+            f"{len(stomp_ids):,} / {len(stomp_ids & bpmd_ids):,} / {len(bpmd_ids - stomp_ids):,}")
+
+    out = ["## NPQ facts", "",
+           "Computed from this session only. Set next to NP's e-mail replies in NP-QUESTIONS.md; observations, not rules.", "",
+           "| NPQ | fact | value | evidence |", "|---|---|---|---|"]
+    for npq, fact, value, evidence in rows:
+        out.append(f"| {npq} | {fact} | {str(value).replace('|', '/')} | {str(evidence).replace('|', '/')} |")
+    return out + [""]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("session", type=Path)
-    ap.add_argument("--conn", choices=["PMD", "TRD"])
+    ap.add_argument("--conn", choices=["PMD", "TRD", "PMD2", "STOMP"])
     ap.add_argument("--timeline-limit", type=int, default=500)
+    ap.add_argument("--npq", action="store_true", help="add the NPQ facts section")
     a = ap.parse_args()
 
     events = load(a.session, a.conn)
@@ -346,6 +560,16 @@ def main():
     lines += section_localview(events)
     lines += section_contracts(events)
     lines += section_checks(events)
+    if a.npq:
+        lines += section_npq(events)
+    text = "\n".join(lines)
+    # Recordings made before the client redacted itself carry the username (e.g. in error texts).
+    manifest = a.session / "session.json"
+    if manifest.exists():
+        user = (json.loads(manifest.read_text(encoding="utf-8")).get("settings") or {}).get("username")
+        if user and user != "<username>":
+            text = re.sub(re.escape(user), "<username>", text, flags=re.IGNORECASE)
+    lines = [text]
     sys.stdout.reconfigure(encoding="utf-8")
     print("\n".join(lines))
 

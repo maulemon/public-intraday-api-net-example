@@ -9,14 +9,17 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Pmd;
 /// Client for the binary Public Market Data (PMD) v2 API.
 /// Subscriptions: local view, delivery areas, contracts, ticker, public statistics, H2H and ATC capacity.
 /// </summary>
-public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, FrameRecorder recorder)
-    : WebSocketConnection("PMD", ssoClient, recorder)
+public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, FrameRecorder recorder, string conn = "PMD")
+    : WebSocketConnection(conn, ssoClient, recorder)
 {
+    /// <summary>Live frame rates per type and delivery area (R-06).</summary>
+    public RateMeter Rates { get; } = new();
+
     /// <summary>Latest contracts seen on the contract stream (populated after <c>csub</c>).</summary>
     public ContractCache Contracts { get; } = new();
 
     /// <summary>Consistency findings for PMD streams (<c>check.*</c> events).</summary>
-    public CheckReporter Checks { get; } = new(recorder, "PMD");
+    public CheckReporter Checks => _checks ??= new CheckReporter(Recorder, LogPrefix);
 
     /// <summary>Local view books rebuilt from snapshot + deltas.</summary>
     public LocalViewState LocalView => _localView ??= new LocalViewState(Contracts, Checks);
@@ -24,9 +27,10 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
     /// <summary>When false, market data frames are recorded but not printed (console output is slow at high rates).</summary>
     public bool PrintFrames { get; set; } = settings.Pmd.PrintFrames;
 
+    private CheckReporter? _checks;
     private LocalViewState? _localView;
     private ContractObserver? _contractObserver;
-    private ContractObserver ContractObserver => _contractObserver ??= new ContractObserver(Contracts, Recorder, Checks);
+    private ContractObserver ContractObserver => _contractObserver ??= new ContractObserver(Contracts, Recorder, Checks, LogPrefix);
 
     protected override void OnSessionStarted(string wsSession)
     {
@@ -47,9 +51,12 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
 
     protected override MessageParser FrameParser => ServerFrame.Parser;
 
+    protected override Google.Protobuf.Reflection.MessageDescriptor ClientFrameDescriptor => ClientFrame.Descriptor;
+
     protected override Task OnFrameAsync(IMessage frame, CancellationToken ct)
     {
         var serverFrame = (ServerFrame)frame;
+        MeasureRate(serverFrame);
 
         switch (serverFrame.PayloadCase)
         {
@@ -67,7 +74,7 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
                 break;
 
             case ServerFrame.PayloadOneofCase.LocalView:
-                LocalView.Apply(serverFrame.LocalView);
+                LocalView.Apply(serverFrame.LocalView, CurrentFrameSeq);
                 if (PrintFrames) PmdPrinters.PrintLocalView(serverFrame.LocalView);
                 break;
 
@@ -78,6 +85,7 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
             case ServerFrame.PayloadOneofCase.Contract:
                 ContractObserver.Observe(serverFrame.Contract); // before Apply: compares with the cached version
                 Contracts.Apply(serverFrame.Contract);
+                LocalView.ContractsSeen(serverFrame.Contract, CurrentFrameSeq);
                 if (PrintFrames) PmdPrinters.PrintContract(serverFrame.Contract);
                 break;
 
@@ -101,6 +109,29 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
         return Task.CompletedTask;
     }
 
+    private void MeasureRate(ServerFrame f)
+    {
+        var bytes = f.CalculateSize();
+        switch (f.PayloadCase)
+        {
+            case ServerFrame.PayloadOneofCase.LocalView:
+                Rates.Add(f.LocalView.IsSnapshot ? "local_view.snapshot" : "local_view.delta", f.LocalView.DeliveryAreaId, bytes, f.LocalView.LocalViews.Count);
+                break;
+            case ServerFrame.PayloadOneofCase.Contract:
+                Rates.Add(f.Contract.IsSnapshot ? "contract.snapshot" : "contract.delta", null, bytes, f.Contract.Contracts.Count);
+                break;
+            case ServerFrame.PayloadOneofCase.PublicStatistic:
+                Rates.Add("public_statistic", null, bytes, f.PublicStatistic.PublicStatistics.Count);
+                break;
+            case ServerFrame.PayloadOneofCase.H2HCapacity:
+                Rates.Add("h2h_capacity", f.H2HCapacity.DeliveryAreaId, bytes, f.H2HCapacity.H2HCapacities.Count);
+                break;
+            default:
+                Rates.Add(FrameRecorder.PayloadName(f), null, bytes, 0);
+                break;
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Heartbeat
     // -------------------------------------------------------------------------
@@ -121,7 +152,10 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
             {
                 Subscribe = new Subscribe { LocalView = new LocalViewSubscription { DeliveryAreas = { areaList } } }
             }, ct))
+        {
+            LocalView.Subscribed(areaList);
             Log("LV-SUB", $"areas=[{string.Join(", ", areaList)}]");
+        }
     }
 
     /// <summary>Sends an Unsubscribe frame for local view. Pass an empty list to unsubscribe from all areas.</summary>
@@ -132,7 +166,10 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
             {
                 Unsubscribe = new Unsubscribe { LocalView = new LocalViewSubscription { DeliveryAreas = { areaList } } }
             }, ct))
+        {
+            LocalView.Unsubscribed(areaList); // R-01: a later re-subscribe starts from its snapshot
             Log("LV-UNSUB", areaList.Count == 0 ? "all areas" : $"areas=[{string.Join(", ", areaList)}]");
+        }
     }
 
     // ── Delivery Area ───────────────────────────────────────────────────────

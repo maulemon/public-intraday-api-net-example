@@ -1,0 +1,36 @@
+using NPS.ID.PublicApi.BinaryApiClient.Pmd;
+using NPS.ID.PublicApi.BinaryApiClient.Stomp;
+using NPS.ID.PublicApi.BinaryApiClient.Trading;
+
+namespace NPS.ID.PublicApi.BinaryApiClient.Connection;
+
+/// <summary>
+/// All connections of the client: the always-on PMD and TRD, plus the optional second PMD connection with the same
+/// user (PMD2, R-10) and the STOMP market-data recorder (R-11), which are opened and stopped at runtime.
+/// </summary>
+public sealed class Connections(PmdClient pmd, TradingClient trading, PmdClient pmd2, StompPmdClient stomp, CancellationToken appCt)
+{
+    public PmdClient Pmd { get; } = pmd;
+    public TradingClient Trading { get; } = trading;
+    public PmdClient Pmd2 { get; } = pmd2;
+    public StompPmdClient Stomp { get; } = stomp;
+
+    /// <summary>Application lifetime; optional connections stop with it.</summary>
+    public CancellationToken AppToken { get; } = appCt;
+
+    public const string Names = "pmd|trd|pmd2|stomp";
+
+    public WebSocketConnection? Find(string name) => name.ToLowerInvariant() switch
+    {
+        "pmd" => Pmd,
+        "trd" => Trading,
+        "pmd2" => Pmd2,
+        "stomp" => Stomp,
+        _ => null,
+    };
+
+    /// <summary>True for connections that can be opened and stopped at runtime.</summary>
+    public bool IsOptional(WebSocketConnection c) => ReferenceEquals(c, Pmd2) || ReferenceEquals(c, Stomp);
+
+    public IEnumerable<PmdClient> PmdClients => [Pmd, Pmd2];
+}

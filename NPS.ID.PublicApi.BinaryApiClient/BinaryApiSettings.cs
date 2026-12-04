@@ -26,8 +26,14 @@ public class BinaryApiSettings
     /// <summary>Persistence of sent/received frames and console output.</summary>
     public RecordingSettings Recording { get; set; } = new();
 
-    /// <summary>Local HTTP control API used by agents / scripts to drive the client.</summary>
+    /// <summary>File-based control API used by agents / scripts to drive the client.</summary>
     public ControlSettings Control { get; set; } = new();
+
+    /// <summary>Unattended long-run protections (auto print off, disk watchdog, periodic checks snapshot).</summary>
+    public GuardSettings Guards { get; set; } = new();
+
+    /// <summary>Optional market-data-only STOMP (legacy PMD) connection, recorded side by side with BPMD.</summary>
+    public StompSettings Stomp { get; set; } = new();
 }
 
 public class RecordingSettings
@@ -37,11 +43,68 @@ public class RecordingSettings
     /// <summary>Root folder for session recordings; relative paths resolve against the working directory.</summary>
     public string Directory { get; set; } = "sessions";
 
-    /// <summary>Number of most recent frames kept in memory for the <c>/events</c> endpoint.</summary>
-    public int MemoryCapacity { get; set; } = 5000;
+    /// <summary>Number of most recent events kept in memory for <c>events</c> (older ones are read from disk).</summary>
+    public int MemoryCapacity { get; set; } = 20000;
 
     /// <summary>Also store the exact wire bytes of each frame (base64 <c>raw</c> field) — needed for byte-exact replay.</summary>
     public bool IncludeRaw { get; set; } = true;
+
+    /// <summary>
+    /// Redacts personal data before it is recorded or returned by the control API: the configuration frame's
+    /// <c>companyUsers</c> map becomes a count (and that frame's <c>raw</c> is dropped), and the configured username
+    /// is replaced with <c>&lt;username&gt;</c> everywhere.
+    /// </summary>
+    public bool Redact { get; set; } = true;
+
+    /// <summary>Starts a new file segment (<c>pmd-0002.ndjson</c> …) every N minutes; 0 = one file per connection.</summary>
+    public int RotateMinutes { get; set; } = 60;
+
+    /// <summary>Gzips closed segments (<c>pmd-0001.ndjson.gz</c>). The client and the bundled tools read them transparently.</summary>
+    public bool CompressClosedSegments { get; set; }
+
+    /// <summary>
+    /// For incoming snapshot/delta payloads with <c>isSnapshot=false</c>, write only <c>raw</c> on disk and omit the
+    /// <c>frame</c> JSON (it can be rebuilt from <c>raw</c> and <c>schema/schema.pb</c>). Memory keeps the full event.
+    /// </summary>
+    public bool CompactDeltas { get; set; }
+
+    /// <summary>Every N lines per file, the seq → file offset is indexed for disk reads.</summary>
+    public int IndexInterval { get; set; } = 1000;
+}
+
+public class GuardSettings
+{
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>Turns console printing off when PMD exceeds this many frames/s (1-min average). 0 = never.</summary>
+    public int AutoPrintOffFramesPerSecond { get; set; } = 50;
+
+    /// <summary>Below this free space on the recording drive a <c>guard.disk-low</c> event is written (once per hour).</summary>
+    public long MinFreeDiskMb { get; set; } = 5120;
+
+    /// <summary>Below this free space <c>raw</c> recording is switched off to slow growth (<c>guard.disk-critical</c>).</summary>
+    public long CriticalFreeDiskMb { get; set; } = 1024;
+
+    /// <summary>Writes a <c>checks.snapshot</c> ctl event with all check counters every N minutes. 0 = never.</summary>
+    public int ChecksSnapshotMinutes { get; set; } = 60;
+}
+
+public class StompSettings
+{
+    /// <summary>Connect at startup. Otherwise use <c>conn stomp open</c>.</summary>
+    public bool Enabled { get; set; }
+
+    /// <summary>SockJS base URL, e.g. wss://intraday-pmd-api-ws-nordpool.test.nordpoolgroup.com/user (ws:// also allowed).</summary>
+    public string Host { get; set; } = "wss://intraday-pmd-api-ws-nordpool.test.nordpoolgroup.com/user";
+
+    /// <summary>API version used in destinations (<c>/user/&lt;user&gt;/v1/…</c>).</summary>
+    public string Version { get; set; } = "v1";
+
+    /// <summary>Client heartbeat interval announced in CONNECT and sent while connected.</summary>
+    public int HeartbeatOutgoingMs { get; set; } = 1000;
+
+    /// <summary>Optional separate token endpoint for STOMP; empty = the BinaryApi SsoUrl.</summary>
+    public string SsoUrl { get; set; } = "";
 }
 
 public class ControlSettings
@@ -60,6 +123,9 @@ public class ControlSettings
 
 public class PmdSettings
 {
+    /// <summary>Open the second PMD connection (PMD2, same user) at startup. Otherwise use <c>conn pmd2 open</c>.</summary>
+    public bool SecondConnection { get; set; }
+
     /// <summary>WebSocket URL template with a {0} placeholder for the session id, e.g. wss://host/api/v2/{0}</summary>
     public string Host { get; set; } = "";
 

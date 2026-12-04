@@ -21,10 +21,13 @@ public class SsoClient
 {
     private readonly BinaryApiSettings _settings;
     private readonly HttpClient _http;
+    private readonly string _url;
 
-    public SsoClient(BinaryApiSettings settings)
+    /// <param name="url">Token endpoint; null = <see cref="BinaryApiSettings.SsoUrl"/>.</param>
+    public SsoClient(BinaryApiSettings settings, string? url = null)
     {
         _settings = settings;
+        _url = string.IsNullOrWhiteSpace(url) ? settings.SsoUrl : url;
         _http = new HttpClient();
         var credentials = Convert.ToBase64String(
             Encoding.UTF8.GetBytes($"{settings.ClientId}:{settings.ClientSecret}"));
@@ -41,7 +44,7 @@ public class SsoClient
             new("password", _settings.Password)
         });
 
-        using var response = await _http.PostAsync(_settings.SsoUrl, content, ct);
+        using var response = await _http.PostAsync(_url, content, ct);
 
         if (!response.IsSuccessStatusCode)
             throw new SsoException(response.StatusCode, await response.Content.ReadAsStringAsync(ct));

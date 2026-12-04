@@ -14,12 +14,14 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Cli;
 public sealed record CommandResult(bool Ok, bool Quit, string? Error, IReadOnlyList<string> Output, IReadOnlyList<SentFrame> Sent);
 
 /// <summary>
-/// Parses and executes command lines against the PMD and Trading connections. Shared by the interactive
-/// console and the HTTP control API; commands are executed one at a time.
+/// Parses and executes command lines against the connections. Shared by the interactive console, the file-based
+/// control API and the scenario runner; commands are executed one at a time.
 /// </summary>
-public sealed class CommandProcessor(PmdClient pmd, TradingClient trading, FrameRecorder recorder)
+public sealed class CommandProcessor(Connections connections, FrameRecorder recorder)
 {
-    private readonly OrderBuilder _orders = new(pmd.Contracts, trading.Configuration, trading.Orders);
+    private readonly PmdClient _pmd = connections.Pmd;
+    private readonly TradingClient _trading = connections.Trading;
+    private readonly OrderBuilder _orders = new(connections.Pmd.Contracts, connections.Trading.Configuration, connections.Trading.Orders);
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     public async Task<CommandResult> ExecuteAsync(string line, CancellationToken ct)
@@ -56,78 +58,74 @@ public sealed class CommandProcessor(PmdClient pmd, TradingClient trading, Frame
     /// <summary>Returns false when the loop should terminate.</summary>
     private async Task<bool> DispatchAsync(string command, string[] args, CancellationToken ct)
     {
+        if (await TryPmdCommandAsync(_pmd, command, args, ct)) return true;
+
         switch (command)
         {
-            // ---------------- PMD subscriptions ----------------
-            case "lvsub":   await pmd.SubscribeLocalViewAsync(RequireAreas(args, command), ct); break;
-            case "lvunsub": await pmd.UnsubscribeLocalViewAsync(OptionalAreas(args), ct); break;
-            case "dasub":   await pmd.SubscribeDeliveryAreaAsync(ct); break;
-            case "daunsub": await pmd.UnsubscribeDeliveryAreaAsync(ct); break;
-            case "csub":    await pmd.SubscribeContractAsync(ct); break;
-            case "cunsub":  await pmd.UnsubscribeContractAsync(ct); break;
-            case "tsub":    await pmd.SubscribeTickerAsync(ct); break;
-            case "tunsub":  await pmd.UnsubscribeTickerAsync(ct); break;
-            case "pssub":   await pmd.SubscribePublicStatisticAsync(RequireAreas(args, command), ct); break;
-            case "psunsub": await pmd.UnsubscribePublicStatisticAsync(OptionalAreas(args), ct); break;
-            case "h2hsub":   await pmd.SubscribeH2HCapacityAsync(RequireCapacityFlows(args, command), ct); break;
-            case "h2hunsub": await pmd.UnsubscribeH2HCapacityAsync(RequireCapacityFlows(args, command), ct); break;
-            case "atcsub":   await pmd.SubscribeAtcCapacityAsync(RequireCapacityFlows(args, command), ct); break;
-            case "atcunsub": await pmd.UnsubscribeAtcCapacityAsync(RequireCapacityFlows(args, command), ct); break;
+            // ---------------- Second PMD connection (same user) ----------------
+            case "pmd2":
+                if (args.Length == 0 || !await TryPmdCommandAsync(connections.Pmd2, args[0].ToLowerInvariant(), args[1..], ct))
+                    throw new CommandException("Usage: pmd2 <PMD command…>, e.g. pmd2 csub | pmd2 lvsub 8 (open it first: conn pmd2 open)");
+                break;
+
+            // ---------------- STOMP market data recorder ----------------
+            case "stomp":
+                await StompAsync(args, ct);
+                break;
 
             // ---------------- Trading subscriptions ----------------
-            case "oersub":   await trading.SubscribeOrderExecutionReportAsync(OptionalInt(args, command), ct); break;
-            case "oerunsub": await trading.UnsubscribeOrderExecutionReportAsync(ct); break;
-            case "ptsub":    await trading.SubscribePrivateTradeAsync(OptionalInt(args, command), ct); break;
-            case "ptunsub":  await trading.UnsubscribePrivateTradeAsync(ct); break;
-            case "tlsub":    await trading.SubscribeThrottlingLimitAsync(ct); break;
-            case "tlunsub":  await trading.UnsubscribeThrottlingLimitAsync(ct); break;
-            case "cfgsub":   await trading.SubscribeConfigurationAsync(ct); break;
-            case "cfgunsub": await trading.UnsubscribeConfigurationAsync(ct); break;
+            case "oersub":   await _trading.SubscribeOrderExecutionReportAsync(OptionalInt(args, command), ct); break;
+            case "oerunsub": await _trading.UnsubscribeOrderExecutionReportAsync(ct); break;
+            case "ptsub":    await _trading.SubscribePrivateTradeAsync(OptionalInt(args, command), ct); break;
+            case "ptunsub":  await _trading.UnsubscribePrivateTradeAsync(ct); break;
+            case "tlsub":    await _trading.SubscribeThrottlingLimitAsync(ct); break;
+            case "tlunsub":  await _trading.UnsubscribeThrottlingLimitAsync(ct); break;
+            case "cfgsub":   await _trading.SubscribeConfigurationAsync(ct); break;
+            case "cfgunsub": await _trading.UnsubscribeConfigurationAsync(ct); break;
 
             // ---------------- Trading requests ----------------
             case "order":
             {
                 var entry = _orders.BuildOrderEntry(ParseOverrides(args), out var clientOrderId);
-                await trading.SendOrderEntryAsync(entry, clientOrderId, ct);
+                await _trading.SendOrderEntryAsync(entry, clientOrderId, ct);
                 break;
             }
             case "modify":
             {
                 if (args.Length == 0) throw new CommandException("Usage: modify <orderId|clientOrderId|last> [qty=..] [price=..] [tif=..] [expire=<min>] [text=..]");
-                await trading.SendModificationAsync(_orders.BuildModify(args[0], ParseOverrides(args[1..])), ct);
+                await _trading.SendModificationAsync(_orders.BuildModify(args[0], ParseOverrides(args[1..])), ct);
                 break;
             }
             case "deac":
             {
                 if (args.Length == 0) throw new CommandException("Usage: deac <orderId|clientOrderId|last>");
-                await trading.SendModificationAsync(_orders.BuildDeactivate(args[0]), ct);
+                await _trading.SendModificationAsync(_orders.BuildDeactivate(args[0]), ct);
                 break;
             }
             case "badorder":
             {
                 var entry = _orders.BuildInvalidOrderEntry(out var clientOrderId);
-                await trading.SendOrderEntryAsync(entry, clientOrderId, ct);
+                await _trading.SendOrderEntryAsync(entry, clientOrderId, ct);
                 break;
             }
             case "badmodify":
-                await trading.SendModificationAsync(_orders.BuildInvalidModify(), ct);
+                await _trading.SendModificationAsync(_orders.BuildInvalidModify(), ct);
                 break;
 
-            // ---------------- Connection flows & recording ----------------
+            // ---------------- Connection flows, injection & recording ----------------
             case "conn":
+                await ConnAsync(args, ct);
+                break;
+            case "send":
             {
-                if (args.Length != 2) throw new CommandException("Usage: conn <pmd|trd> <close|abort|hold|resume|refresh>");
-                WebSocketConnection target = args[0].ToLowerInvariant() switch
-                {
-                    "pmd" => pmd,
-                    "trd" => trading,
-                    _ => throw new CommandException("Usage: conn <pmd|trd> <close|abort|hold|resume|refresh>"),
-                };
+                if (args.Length < 3) throw new CommandException($"Usage: send <{Connections.Names}> <json|b64|text|size> <argument…>");
+                var target = connections.Find(args[0]) ?? throw new CommandException($"Unknown connection '{args[0]}'. Use {Connections.Names}.");
                 try
                 {
-                    ConsoleIO.Write($"[{target.LogPrefix}] [CONN       ] {await target.ControlAsync(args[1].ToLowerInvariant(), ct)}");
+                    var result = await target.InjectAsync(args[1].ToLowerInvariant(), string.Join(' ', args[2..]), ct);
+                    ConsoleIO.Write($"[{target.LogPrefix}] [SEND       ] {result}");
                 }
-                catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+                catch (Exception ex) when (ex is ArgumentException or FormatException or Google.Protobuf.InvalidJsonException or Google.Protobuf.InvalidProtocolBufferException)
                 {
                     throw new CommandException(ex.Message);
                 }
@@ -143,13 +141,13 @@ public sealed class CommandProcessor(PmdClient pmd, TradingClient trading, Frame
             }
             case "print":
             {
-                pmd.PrintFrames = args.Length == 0 ? !pmd.PrintFrames : args[0].ToLowerInvariant() switch
+                _pmd.PrintFrames = args.Length == 0 ? !_pmd.PrintFrames : args[0].ToLowerInvariant() switch
                 {
                     "on" => true,
                     "off" => false,
                     _ => throw new CommandException("Usage: print [on|off]"),
                 };
-                ConsoleIO.Write($"[PMD] market data printing {(pmd.PrintFrames ? "on" : "off")} (recording is unaffected)");
+                ConsoleIO.Write($"[PMD] market data printing {(_pmd.PrintFrames ? "on" : "off")} (recording is unaffected)");
                 break;
             }
 
@@ -157,9 +155,10 @@ public sealed class CommandProcessor(PmdClient pmd, TradingClient trading, Frame
             case "hb":
             {
                 var target = args.Length > 0 ? args[0].ToLowerInvariant() : "all";
-                if (target is "pmd" or "all") await pmd.SendHeartbeatAsync(ct);
-                if (target is "trd" or "all") await trading.SendHeartbeatAsync(ct);
-                if (target is not ("pmd" or "trd" or "all")) throw new CommandException("Usage: hb [pmd|trd]");
+                if (target is "pmd" or "all") await _pmd.SendHeartbeatAsync(ct);
+                if (target is "trd" or "all") await _trading.SendHeartbeatAsync(ct);
+                if (target is "pmd2") await connections.Pmd2.SendHeartbeatAsync(ct);
+                if (target is not ("pmd" or "trd" or "pmd2" or "all")) throw new CommandException("Usage: hb [pmd|trd|pmd2]");
                 break;
             }
             case "help":
@@ -170,8 +169,10 @@ public sealed class CommandProcessor(PmdClient pmd, TradingClient trading, Frame
             case "exit":
             case "q":
                 await Task.WhenAll(
-                    pmd.CloseAsync("User quit", CancellationToken.None),
-                    trading.CloseAsync("User quit", CancellationToken.None));
+                    _pmd.CloseAsync("User quit", CancellationToken.None),
+                    _trading.CloseAsync("User quit", CancellationToken.None),
+                    connections.Pmd2.StopAsync(),
+                    connections.Stomp.StopAsync());
                 return false;
 
             default:
@@ -179,6 +180,85 @@ public sealed class CommandProcessor(PmdClient pmd, TradingClient trading, Frame
         }
 
         return true;
+    }
+
+    /// <summary>PMD subscription commands, for the main PMD connection or PMD2.</summary>
+    private static async Task<bool> TryPmdCommandAsync(PmdClient pmd, string command, string[] args, CancellationToken ct)
+    {
+        switch (command)
+        {
+            case "lvsub":   await pmd.SubscribeLocalViewAsync(RequireAreas(args, command), ct); return true;
+            case "lvunsub": await pmd.UnsubscribeLocalViewAsync(OptionalAreas(args), ct); return true;
+            case "dasub":   await pmd.SubscribeDeliveryAreaAsync(ct); return true;
+            case "daunsub": await pmd.UnsubscribeDeliveryAreaAsync(ct); return true;
+            case "csub":    await pmd.SubscribeContractAsync(ct); return true;
+            case "cunsub":  await pmd.UnsubscribeContractAsync(ct); return true;
+            case "tsub":    await pmd.SubscribeTickerAsync(ct); return true;
+            case "tunsub":  await pmd.UnsubscribeTickerAsync(ct); return true;
+            case "pssub":   await pmd.SubscribePublicStatisticAsync(RequireAreas(args, command), ct); return true;
+            case "psunsub": await pmd.UnsubscribePublicStatisticAsync(OptionalAreas(args), ct); return true;
+            case "h2hsub":   await pmd.SubscribeH2HCapacityAsync(RequireCapacityFlows(args, command), ct); return true;
+            case "h2hunsub": await pmd.UnsubscribeH2HCapacityAsync(RequireCapacityFlows(args, command), ct); return true;
+            case "atcsub":   await pmd.SubscribeAtcCapacityAsync(RequireCapacityFlows(args, command), ct); return true;
+            case "atcunsub": await pmd.UnsubscribeAtcCapacityAsync(RequireCapacityFlows(args, command), ct); return true;
+            default: return false;
+        }
+    }
+
+    private async Task ConnAsync(string[] args, CancellationToken ct)
+    {
+        const string usage = $"Usage: conn <{Connections.Names}> <close|abort|hold|resume|refresh [bad|skip]|slow <ms>|pause <s>> " +
+                             "(pmd2 and stomp also: open|stop)";
+        if (args.Length < 2) throw new CommandException(usage);
+        var target = connections.Find(args[0]) ?? throw new CommandException(usage);
+        var action = args[1].ToLowerInvariant();
+
+        string result;
+        if (action is "open" or "stop")
+        {
+            if (!connections.IsOptional(target)) throw new CommandException($"'{action}' is only for pmd2 and stomp; use close/hold for {args[0]}.");
+            recorder.RecordControl(target.LogPrefix, "client.action", target.WsSession, new { action, args = Array.Empty<string>() });
+            result = action == "open"
+                ? target.Start(connections.AppToken) ? "starting" : "already running"
+                : await target.StopAsync() ? "stopped" : "not running";
+        }
+        else
+        {
+            try
+            {
+                result = await target.ControlAsync(action, args[2..], ct);
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+            {
+                throw new CommandException(ex.Message);
+            }
+        }
+        ConsoleIO.Write($"[{target.LogPrefix}] [CONN       ] {result}");
+    }
+
+    private async Task StompAsync(string[] args, CancellationToken ct)
+    {
+        const string usage = "Usage: stomp sub <topic> | stomp unsub <id|topic> | stomp subs   " +
+                             "(topic e.g. streaming/localview/8, conflated/contracts, streaming/deliveryAreas; open first: conn stomp open)";
+        var stomp = connections.Stomp;
+        switch (args.FirstOrDefault()?.ToLowerInvariant())
+        {
+            case "sub" when args.Length >= 2:
+                foreach (var topic in args[1..])
+                    ConsoleIO.Write($"[STOMP] [SUB        ] {topic} -> {await stomp.SubscribeAsync(topic, ct)}");
+                break;
+            case "unsub" when args.Length == 2:
+                ConsoleIO.Write($"[STOMP] [UNSUB      ] {await stomp.UnsubscribeAsync(args[1], ct)}");
+                break;
+            case "subs":
+                var subs = stomp.Subscriptions;
+                ConsoleIO.Write(subs.Count == 0
+                    ? "[STOMP] no subscriptions"
+                    : string.Join(Environment.NewLine, subs.Select(s => $"[STOMP] {s.Key} {recorder.Redactor.Scrub(s.Value)}")));
+                break;
+            default:
+                throw new CommandException(usage);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -265,6 +345,11 @@ public sealed class CommandProcessor(PmdClient pmd, TradingClient trading, Frame
               pssub <areas> | psunsub [areas]  Public statistics for delivery areas
               h2hsub | h2hunsub <area[:conn,...]>  Hub-to-hub capacities
               atcsub | atcunsub <area[:conn,...]>  ATC capacities
+              pmd2 <PMD command>     Same commands on the second PMD connection (conn pmd2 open first)
+
+            STOMP market data (legacy API, recorded as conn STOMP; conn stomp open first):
+              stomp sub <topic…>     e.g. stomp sub streaming/localview/8 conflated/contracts streaming/deliveryAreas
+              stomp unsub <id|topic> | stomp subs
 
             Trading commands:
               oersub [n]             Subscribe to order execution reports (optional snapshot size)
@@ -281,19 +366,30 @@ public sealed class CommandProcessor(PmdClient pmd, TradingClient trading, Frame
               badorder               Send an intentionally invalid order entry (demonstrates TradingAck errors)
               badmodify              Send a modify for a non-existent order (demonstrates ITEM_NOT_FOUND)
 
-            Connection flows & recording:
-              conn <pmd|trd> close   Graceful close (1000); reconnects immediately with a new session
-              conn <pmd|trd> abort   Drop the socket without close handshake (network failure); reconnects after back-off
-              conn <pmd|trd> hold    Close and stay disconnected ...
-              conn <pmd|trd> resume  ... until resumed
-              conn <pmd|trd> refresh Fetch a new token and send a token refresh now
+            Connection flows (<c> = pmd | trd | pmd2 | stomp):
+              conn <c> close         Graceful close (1000); reconnects immediately with a new session
+              conn <c> abort         Drop the socket without close handshake (network failure); reconnects after back-off
+              conn <c> hold          Close and stay disconnected ...
+              conn <c> resume        ... until resumed
+              conn <c> refresh       Fetch a new token and send a token refresh now
+              conn <c> refresh bad   Send an invalid token in a token refresh
+              conn <c> refresh skip  Skip the next automatic refresh (token.expired is recorded at validTo)
+              conn <c> slow <ms>     Read at most one frame per <ms> (0 = off): slow-consumer test
+              conn <c> pause <s>     Stop reading for <s> seconds once
+              conn pmd2|stomp open|stop  Start / stop the optional connections
+
+            Injection & recording:
+              send <c> json <ClientFrame JSON>   Send a hand-built frame, e.g. send pmd json {"subscribe":{}}
+              send <c> b64 <base64>              Send raw bytes as a binary frame
+              send <c> text <text>               Send a text frame
+              send <c> size <bytes>              Send a heartbeat padded with an unknown field to <bytes>
               mark <text>            Write a scenario marker into the recording
               print [on|off]         Toggle printing of market data frames (always recorded)
 
             General:
-              hb [pmd|trd]           Send a heartbeat (both connections by default)
+              hb [pmd|trd|pmd2]      Send a heartbeat (pmd and trd by default)
               help | ?               Show this help
-              quit | exit | q        Close both connections and exit
+              quit | exit | q        Close all connections and exit
 
             """;
 }
