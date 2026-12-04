@@ -118,11 +118,17 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
                 break;
             case "send":
             {
-                if (args.Length < 3) throw new CommandException($"Usage: send <{Connections.Names}> <json|b64|text|size> <argument…>");
+                if (args.Length < 2) throw new CommandException($"Usage: send <{Connections.Names}> <json|b64|text|size> <argument…>");
                 var target = connections.Find(args[0]) ?? throw new CommandException($"Unknown connection '{args[0]}'. Use {Connections.Names}.");
+                var mode = args[1].ToLowerInvariant();
+                // An empty argument (nothing, "" or '') sends an empty frame: b64 → 0-byte binary, text → empty text (R-24).
+                var argument = string.Join(' ', args[2..]);
+                if (argument is "\"\"" or "''") argument = "";
+                if (argument.Length == 0 && mode is not ("b64" or "text"))
+                    throw new CommandException($"Usage: send <{Connections.Names}> {mode} <argument…> (only b64 and text may be empty)");
                 try
                 {
-                    var result = await target.InjectAsync(args[1].ToLowerInvariant(), string.Join(' ', args[2..]), ct);
+                    var result = await target.InjectAsync(mode, argument, ct);
                     ConsoleIO.Write($"[{target.LogPrefix}] [SEND       ] {result}");
                 }
                 catch (Exception ex) when (ex is ArgumentException or FormatException or Google.Protobuf.InvalidJsonException or Google.Protobuf.InvalidProtocolBufferException)
@@ -207,7 +213,7 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
 
     private async Task ConnAsync(string[] args, CancellationToken ct)
     {
-        const string usage = $"Usage: conn <{Connections.Names}> <close|abort|hold|resume|refresh [bad|skip]|slow <ms>|pause <s>> " +
+        const string usage = $"Usage: conn <{Connections.Names}> <close|abort|hold|resume|refresh [bad|skip]|slow <ms>|pause <s>|rcvbuf <bytes>|deflate on|off> " +
                              "(pmd2 and stomp also: open|stop)";
         if (args.Length < 2) throw new CommandException(usage);
         var target = connections.Find(args[0]) ?? throw new CommandException(usage);
@@ -376,11 +382,13 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
               conn <c> refresh skip  Skip the next automatic refresh (token.expired is recorded at validTo)
               conn <c> slow <ms>     Read at most one frame per <ms> (0 = off): slow-consumer test
               conn <c> pause <s>     Stop reading for <s> seconds once
+              conn <c> rcvbuf <bytes>  Fixed TCP receive buffer from the next connection (0 = OS default)
+              conn <c> deflate on|off  permessage-deflate from the next connection
               conn pmd2|stomp open|stop  Start / stop the optional connections
 
             Injection & recording:
               send <c> json <ClientFrame JSON>   Send a hand-built frame, e.g. send pmd json {"subscribe":{}}
-              send <c> b64 <base64>              Send raw bytes as a binary frame
+              send <c> b64 <base64>              Send raw bytes as a binary frame (no argument or "" = empty frame)
               send <c> text <text>               Send a text frame
               send <c> size <bytes>              Send a heartbeat padded with an unknown field to <bytes>
               mark <text>            Write a scenario marker into the recording

@@ -131,6 +131,16 @@ public class PmdSettings
 
     /// <summary>Print market data frames to the console (they are always recorded). Toggle at runtime with 'print'.</summary>
     public bool PrintFrames { get; set; } = true;
+
+    /// <summary>
+    /// Fixed TCP receive buffer (<c>SO_RCVBUF</c>) for PMD and PMD2 sockets, set before connecting; 0 = OS default
+    /// (auto-tuning). A small value lets a slow consumer fill the server's send queue. Change at runtime with
+    /// <c>conn &lt;c&gt; rcvbuf &lt;bytes&gt;</c> (effective from the next connection).
+    /// </summary>
+    public int ReceiveBufferBytes { get; set; }
+
+    /// <summary>Offer permessage-deflate on PMD and PMD2 (spec recommendation). Runtime: <c>conn &lt;c&gt; deflate on|off</c>.</summary>
+    public bool Deflate { get; set; } = true;
 }
 
 public class TradingSettings

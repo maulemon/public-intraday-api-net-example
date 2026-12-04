@@ -49,6 +49,10 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
     protected override IMessage BuildTokenRefreshFrame(string token) =>
         new ClientFrame { TokenRefresh = new TokenRefresh { Token = token } };
 
+    protected override int DefaultReceiveBufferBytes => settings.Pmd.ReceiveBufferBytes;
+
+    protected override bool DefaultDeflate => settings.Pmd.Deflate;
+
     protected override MessageParser FrameParser => ServerFrame.Parser;
 
     protected override Google.Protobuf.Reflection.MessageDescriptor ClientFrameDescriptor => ClientFrame.Descriptor;

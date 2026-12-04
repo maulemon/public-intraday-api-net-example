@@ -178,6 +178,8 @@ The first `contract` event after cursor 26 was seq 28: **one snapshot frame of 1
 | `conn <c> refresh skip` | Skips the next automatic refresh. `token.refresh-skipped` is recorded, then `token.expired` at `validTo` if the socket is still open. No further automatic refresh on that socket until `conn <c> refresh` |
 | `conn <c> slow <ms>` | Reads at most one frame every `<ms>` (0 = off), so the server's send queue fills (slow consumer) |
 | `conn <c> pause <s>` | Stops reading for `<s>` seconds once (`receive.paused` / `receive.resumed`) |
+| `conn <c> rcvbuf <bytes>` | Fixed TCP receive buffer (`SO_RCVBUF`) **from the next connection** (0 = OS default with auto-tuning). Follow with `conn <c> close` to apply now. Without it, the OS buffer absorbs megabytes and `slow` never fills the server's queue (A7) |
+| `conn <c> deflate on\|off` | Offer permessage-deflate **from the next connection**. `off` stops compression from hiding the backlog |
 | `conn pmd2\|stomp open` / `stop` | Starts / stops the optional connections |
 
 **Injection and recording**
@@ -185,7 +187,7 @@ The first `contract` event after cursor 26 was seq 28: **one snapshot frame of 1
 | Command | Effect |
 |---|---|
 | `send <c> json <ClientFrame JSON>` | Sends a hand-built frame, e.g. `send pmd json {"subscribe":{"localView":{"deliveryAreas":[8,8]}}}`. Protobuf JSON names (camelCase) |
-| `send <c> b64 <base64>` | Sends raw bytes as a binary frame |
+| `send <c> b64 <base64>` | Sends raw bytes as a binary frame. No argument (or `""`) sends an **empty** binary frame |
 | `send <c> text <text>` | Sends a text frame |
 | `send <c> size <bytes>` | Sends a heartbeat padded with an unknown field to about `<bytes>` (oversized frame) |
 | `mark <text>` | Scenario marker in the recording (`type` `scenario.mark`) |
@@ -193,6 +195,8 @@ The first `contract` event after cursor 26 was seq 28: **one snapshot frame of 1
 | `hb [pmd\|trd\|pmd2]` | Sends a heartbeat frame |
 
 Injected frames that parse as a `ClientFrame` are recorded as normal `out` frames with `"injected": true`; anything else is recorded as a `ws.injected` ctl event with the bytes.
+
+Out frames are recorded **after** the send completes. For a frame of 64 KiB or more a `send.start` ctl event is recorded first, because the server can react (e.g. close) before the send finishes, giving its reaction a lower `seq` than the out frame. Order by `send.start` in that case.
 
 **Trading. Only when the user asks.**
 
@@ -271,8 +275,9 @@ Every event (in `events` replies and in the `.ndjson` files) has these fields:
 | `control.started` | the control folder path |
 | `sso.request` / `sso.token` / `sso.error` | `reason` (connect, refresh, manual-refresh), `durationMs`, `expiresIn`, `validTo`, JWT `claims`. The token itself is never stored |
 | `token.bad-refresh` / `token.refresh-skipped` / `token.expired` | invalid token sent; automatic refresh skipped (`validTo`); expiry reached on an open socket (`connected`) |
-| `ws.connecting` | `attempt`, `isReconnect`, `url`, request headers, deflate offer |
-| `ws.open` / `ws.handshake-failed` | `httpStatus`, `responseHeaders`, `durationMs`; on failure an `error` |
+| `ws.connecting` | `attempt`, `isReconnect`, `url`, request headers, deflate offer (`null` = off), requested `receiveBufferBytes` (`null` = OS default) |
+| `ws.open` / `ws.handshake-failed` | `httpStatus`, `responseHeaders`, `durationMs`, effective `receiveBufferBytes` (as the OS reports it); on failure an `error` |
+| `send.start` | `bytes`, `messageType`. Recorded before sending a frame of 64 KiB or more; the `out` frame follows when the send completes |
 | `ws.close-sent` / `ws.close` | `initiator` (client or server), `status`, `statusName`, `description` |
 | `ws.ended` | `endedBy`, `state`, `closeStatus`, `connectedForMs` |
 | `ws.error` / `reconnect.wait` / `connection.stopped` | the exception, the back-off `delayMs`, the final attempt count |
@@ -377,7 +382,7 @@ Operators: `==` `!=` `<` `<=` `>` `>=`. The same files are meant to become simul
 | **F8** | `conn pmd refresh skip`, wait past `validTo` | Does the server enforce `validTo` on an open socket (`token.expired`, then close?) |
 | **A5** | `conn pmd2 open`, `pmd2 csub`, both running | Are both sessions kept? Is one closed (code, text)? (NPQ14) |
 | **A6** | `conn stomp open`, `stomp sub conflated/contracts streaming/localview/<area>`, plus `csub` / `lvsub <area>` | Side-by-side STOMP vs BPMD ids, names, `updatedAt` (NPQ1, NPQ4, NPQ10, NPQ11) |
-| **A7** | Many areas subscribed, `conn pmd slow <ms>` (or `pause <s>`) | When does the server give up? Close code and text (`SLOW_CONSUMER`?), frames lost? |
+| **A7** | `conn pmd rcvbuf 65536`, `conn pmd deflate off`, `conn pmd close` (check `ws.open` `receiveBufferBytes`), resubscribe many areas, then `conn pmd slow <ms>` (or `pause <s>`) | When does the server give up? Close code and text (`SLOW_CONSUMER`?), frames lost? Without a fixed buffer the OS absorbed 7.6 MB for 10 min (2026-12-04) |
 | **I1** | `send pmd json …`: unknown subscribe type, empty subscribe, duplicate area, `send pmd size 2000000`, `send pmd text hello` | The real server's reaction to malformed or unusual client frames (simulator M2) |
 
 Find area ids with `exec dasub`, then `events type=delivery_area limit=1 wait=10`.
@@ -467,7 +472,7 @@ Keep observations (what the data shows) separate from interpretation (what it pr
   - `Control:Directory`: the control folder. The `BINARY_API_CONTROL_DIR` environment variable overrides it.
   - `Recording`: `Directory`; `MemoryCapacity` (20,000 events); `IncludeRaw`; `Redact` (default on: `companyUsers` → count, username → `<username>`, in the recording and in control replies); `RotateMinutes` (60; 0 = one file per connection); `CompressClosedSegments` (gzip closed segments, default off); `CompactDeltas` (store deltas as `raw` only, default off; roughly halves the size); `IndexInterval`.
   - `Guards`: `AutoPrintOffFramesPerSecond` (50), `MinFreeDiskMb` (5,120: `guard.disk-low` hourly), `CriticalFreeDiskMb` (1,024: `raw` recording off), `ChecksSnapshotMinutes` (60).
-  - `Pmd:PrintFrames`, `Pmd:SecondConnection` (open PMD2 at startup).
+  - `Pmd:PrintFrames`, `Pmd:SecondConnection` (open PMD2 at startup), `Pmd:ReceiveBufferBytes` (fixed `SO_RCVBUF` for PMD and PMD2, 0 = OS default), `Pmd:Deflate` (default true). The last two can be changed at runtime with `conn <c> rcvbuf` / `deflate`.
   - `Stomp`: `Enabled` (connect at startup), `Host` (SockJS base URL, `wss://` or `ws://`), `Version` (`v1`), `HeartbeatOutgoingMs`, `SsoUrl` (empty = the BPMD one).
   - `Trading:AutoHibe` and `Trading:AbortExisting`.
 - **Long runs (24 h):** keep rotation on, consider `CompressClosedSegments` and `CompactDeltas`. With 10 areas the recording grows about 0.9 GB/h uncompressed.

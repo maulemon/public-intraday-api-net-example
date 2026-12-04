@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IdentityModel.Tokens.Jwt;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using Google.Protobuf;
 using Google.Protobuf.Reflection;
@@ -41,6 +42,14 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     private volatile bool _skipNextRefresh;
     private TaskCompletionSource _tokenChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    // Transport options (R-23), applied on the next connect. Null = the configured default.
+    private int? _receiveBufferBytes;
+    private bool? _deflate;
+
+    // Sends at least this large get a send.start ctl event first (R-25): the server may react (close) before
+    // the send completes and the out frame is recorded.
+    private const int LargeSendBytes = 64 * 1024;
+
     // Optional connections (PMD2, STOMP) are started and stopped at runtime.
     private CancellationTokenSource? _runCts;
     private Task? _runTask;
@@ -72,9 +81,17 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
                 pausedUntil = until > DateTime.UtcNow.Ticks ? new DateTime(until, DateTimeKind.Utc) : (DateTime?)null,
                 skipNextRefresh = _skipNextRefresh,
                 held = _held,
+                receiveBufferBytes = ReceiveBufferBytes,
+                deflate = Deflate,
             };
         }
     }
+
+    /// <summary>Fixed SO_RCVBUF for the next connection; 0 = OS default.</summary>
+    private int ReceiveBufferBytes => _receiveBufferBytes ?? DefaultReceiveBufferBytes;
+
+    /// <summary>Whether the next connection offers permessage-deflate.</summary>
+    private bool Deflate => _deflate ?? DefaultDeflate;
 
     // -------------------------------------------------------------------------
     // Abstract / virtual hooks
@@ -94,6 +111,12 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
 
     /// <summary>Descriptor of this endpoint's ClientFrame (for the <c>send</c> command); null when not protobuf.</summary>
     protected virtual MessageDescriptor? ClientFrameDescriptor => null;
+
+    /// <summary>Configured SO_RCVBUF (0 = OS default); overridable at runtime with <c>conn … rcvbuf</c>.</summary>
+    protected virtual int DefaultReceiveBufferBytes => 0;
+
+    /// <summary>Configured permessage-deflate offer; overridable at runtime with <c>conn … deflate</c>.</summary>
+    protected virtual bool DefaultDeflate => true;
 
     /// <summary>Sends a token refresh. STOMP overrides this with its own command frame.</summary>
     protected virtual Task<bool> SendTokenRefreshAsync(string token, CancellationToken ct) =>
@@ -268,6 +291,8 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// refresh [bad|skip] — send a fresh token now; 'bad' sends an invalid token; 'skip' skips the next automatic refresh.
     /// slow &lt;ms&gt; — wait this long before reading each frame (0 = off), so the server's send queue fills.
     /// pause &lt;s&gt; — stop reading for this many seconds, once.
+    /// rcvbuf &lt;bytes&gt; — fixed TCP receive buffer from the next connection (0 = OS default).
+    /// deflate on|off — offer permessage-deflate from the next connection.
     /// </summary>
     public async Task<string> ControlAsync(string action, string[] args, CancellationToken ct)
     {
@@ -334,8 +359,24 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
                 Interlocked.Exchange(ref _pauseUntilTicks, DateTime.UtcNow.AddSeconds(seconds).Ticks);
                 return $"not reading for {seconds:0.###} s (takes effect before the next frame)";
 
+            case "rcvbuf":
+                if (args.Length != 1 || !int.TryParse(args[0], out var rcvbuf) || rcvbuf < 0)
+                    throw new ArgumentException("Usage: conn <pmd|trd|pmd2|stomp> rcvbuf <bytes> (0 = OS default)");
+                _receiveBufferBytes = rcvbuf;
+                return (rcvbuf == 0 ? "TCP receive buffer: OS default" : $"TCP receive buffer: {rcvbuf:N0} bytes") +
+                       " from the next connection (conn … close to reconnect now)";
+
+            case "deflate":
+                _deflate = args.FirstOrDefault()?.ToLowerInvariant() switch
+                {
+                    "on" => true,
+                    "off" => false,
+                    _ => throw new ArgumentException("Usage: conn <pmd|trd|pmd2|stomp> deflate on|off"),
+                };
+                return $"permessage-deflate {(_deflate.Value ? "on" : "off")} from the next connection (conn … close to reconnect now)";
+
             default:
-                throw new ArgumentException($"Unknown action '{action}'. Use close|abort|hold|resume|refresh|slow|pause.");
+                throw new ArgumentException($"Unknown action '{action}'. Use close|abort|hold|resume|refresh|slow|pause|rcvbuf|deflate.");
         }
     }
 
@@ -360,6 +401,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
                 break;
             }
             case "b64":
+                // Empty argument (or "") = an empty binary frame (R-24).
                 bytes = Convert.FromBase64String(argument);
                 break;
             case "text":
@@ -457,6 +499,10 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         await _sendLock.WaitAsync(ct);
         try
         {
+            // The out frame is recorded after the send completes; for a large frame the server may already have
+            // answered (or closed) by then, so mark the start too (R-25: close seq 19232 < out frame seq 19233).
+            if (bytes.Length >= LargeSendBytes)
+                recorder.RecordControl(LogPrefix, "send.start", _wsSession, new { bytes = bytes.Length, messageType = type.ToString() });
             await ws.SendAsync(bytes, type, endOfMessage: true, ct);
         }
         finally
@@ -524,9 +570,33 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         webSocket.Options.SetRequestHeader("Authorization", $"Bearer {token}");
         webSocket.Options.CollectHttpResponseDetails = true; // keep handshake status + headers, also on failure
 
-        // Enable permessage-deflate compression as recommended by the spec.
-        var deflate = new WebSocketDeflateOptions();
+        // Enable permessage-deflate compression as recommended by the spec (can be switched off for slow-consumer tests).
+        var deflate = Deflate ? new WebSocketDeflateOptions() : null;
         webSocket.Options.DangerousDeflateOptions = deflate;
+
+        // A fixed SO_RCVBUF needs our own socket, set before connecting (the TCP window scale is negotiated then).
+        var receiveBufferBytes = ReceiveBufferBytes;
+        int? effectiveReceiveBuffer = null;
+        using var invoker = receiveBufferBytes > 0
+            ? new HttpMessageInvoker(new SocketsHttpHandler
+            {
+                ConnectCallback = async (context, token) =>
+                {
+                    var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true, ReceiveBufferSize = receiveBufferBytes };
+                    try
+                    {
+                        await socket.ConnectAsync(context.DnsEndPoint, token);
+                        effectiveReceiveBuffer = socket.ReceiveBufferSize;
+                        return new NetworkStream(socket, ownsSocket: true);
+                    }
+                    catch
+                    {
+                        socket.Dispose();
+                        throw;
+                    }
+                },
+            })
+            : null;
 
         Log("CONNECT", uri.ToString());
         recorder.RecordControl(LogPrefix, "ws.connecting", sessionId, new
@@ -535,18 +605,20 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             isReconnect,
             url = uri.ToString(),
             requestHeaders = new Dictionary<string, string> { ["Authorization"] = "Bearer <redacted>" },
-            deflate = new
+            deflate = deflate is null ? null : new
             {
                 deflate.ClientMaxWindowBits, deflate.ClientContextTakeover,
                 deflate.ServerMaxWindowBits, deflate.ServerContextTakeover,
             },
+            receiveBufferBytes = receiveBufferBytes > 0 ? receiveBufferBytes : (int?)null,
             keepAliveIntervalMs = (long)webSocket.Options.KeepAliveInterval.TotalMilliseconds,
         });
 
         var sw = Stopwatch.StartNew();
         try
         {
-            await webSocket.ConnectAsync(uri, ct);
+            if (invoker is null) await webSocket.ConnectAsync(uri, ct);
+            else await webSocket.ConnectAsync(uri, invoker, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
@@ -568,6 +640,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             httpStatus = (int)webSocket.HttpStatusCode,
             responseHeaders = webSocket.HttpResponseHeaders,
             subProtocol = webSocket.SubProtocol,
+            receiveBufferBytes = effectiveReceiveBuffer, // as reported by the OS (Linux doubles the request)
         });
         webSocket.HttpResponseHeaders = null; // release, as recommended by the API
         OnSessionStarted(sessionId);
