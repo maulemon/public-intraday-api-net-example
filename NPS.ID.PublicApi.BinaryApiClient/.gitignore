@@ -1,6 +1,15 @@
 # Local overrides with credentials — never commit (loaded as optional by Program.cs)
 appsettings.local.json
 
-# Default control folder (file-based control API) and local session recordings
-control/
+# Default control folder (file-based control API). On case-insensitive file systems it is the same directory as the
+# Control/ source folder, so only the files the client writes there are ignored, not the folder itself.
+/control/requests/
+/control/responses/
+/control/evidence/
+/control/bapi.sh
+/control/README.md
+/control/session_report.py
+/control/extract_evidence.py
+
+# Local session recordings
 sessions/
