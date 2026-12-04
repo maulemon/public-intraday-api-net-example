@@ -1,2 +1,6 @@
 # Local overrides with credentials — never commit (loaded as optional by Program.cs)
 appsettings.local.json
+
+# Default control folder (file-based control API) and local session recordings
+control/
+sessions/

@@ -61,7 +61,7 @@ No GitHub Packages authentication is required — uses only public NuGet package
 | `Username`, `Password` | Your API credentials |
 | `Recording:Enabled`, `Recording:Directory` | Persist every sent/received frame as NDJSON (plus `console.log`) to `<Directory>/<UTC timestamp>/` (default `sessions/` under the working directory) |
 | `Recording:MemoryCapacity` | Number of recent frames kept in memory for the control API (default 5000) |
-| `Control:Enabled`, `Control:Port` | Local HTTP control API on `http://localhost:<Port>/` (default 5180) for driving the client from scripts / AI agents — see [AGENTS.md](NPS.ID.PublicApi.BinaryApiClient/AGENTS.md) |
+| `Control:Enabled`, `Control:Directory` | File-based control API for driving the client from scripts / AI agents: JSON requests in `<Directory>/requests`, responses in `<Directory>/responses`, client script `<Directory>/bapi.sh` (default `control`; env `BINARY_API_CONTROL_DIR` overrides) — see [AGENTS.md](NPS.ID.PublicApi.BinaryApiClient/AGENTS.md) |
 
 
 **Build & run:**

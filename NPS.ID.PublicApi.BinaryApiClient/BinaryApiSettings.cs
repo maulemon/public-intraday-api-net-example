@@ -48,8 +48,14 @@ public class ControlSettings
 {
     public bool Enabled { get; set; } = true;
 
-    /// <summary>Port of the control API. It only ever listens on localhost.</summary>
-    public int Port { get; set; } = 5180;
+    /// <summary>
+    /// Folder watched for <c>requests/*.json</c>; responses go to <c>responses/</c>. Relative paths resolve against the
+    /// working directory. The BINARY_API_CONTROL_DIR environment variable overrides it.
+    /// </summary>
+    public string Directory { get; set; } = "control";
+
+    /// <summary>How often the requests folder is scanned.</summary>
+    public int PollIntervalMs { get; set; } = 200;
 }
 
 public class PmdSettings

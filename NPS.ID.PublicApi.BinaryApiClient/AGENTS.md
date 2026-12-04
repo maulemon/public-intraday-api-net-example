@@ -1,166 +1,367 @@
-# Operating the Binary API client as an agent
+# Binary API client: agent guide
 
-This client keeps one WebSocket connection to the Nord Pool Intraday **PMD v2** (public market data) API and one to the **Trading v2** API. A human starts it once. After that you drive it through a local HTTP API at `http://localhost:5180/`. Never restart the process to change what it does: send commands instead.
+You are operating a running client connected to the **Nord Pool Intraday Binary API**. It holds two WebSockets:
+- **PMD**: public market data (contracts, local view order books, ticker, and so on).
+- **TRD**: trading (orders, execution reports, configuration).
 
-## Ground rules
+You control it by **dropping request files into a folder** through the `bapi.sh` script. You cannot restart it and you do not need to. Every frame and event is **recorded to disk** for later analysis.
 
-- **Check it is running first:** `curl -s http://localhost:5180/status`. If the connection is refused, the client is not running. Ask the user to start it rather than starting it yourself, unless they told you to (see [Starting it headless](#starting-it-headless)).
-- **Trading commands place real orders** on whatever environment `appsettings` points to. Only run `order`, `modify` and `deac` when the user asked for them. Prefer the defaults (a SELL far from the market) unless told otherwise.
-- **Do not send `quit`** unless the user asks. It stops the client for everyone.
-- Commands run one at a time. The same commands typed in the console behave identically.
+> This file is installed as `README.md` in the control folder, next to `bapi.sh` and `session_report.py`. In the git repo it is `NPS.ID.PublicApi.BinaryApiClient/AGENTS.md`.
 
-## The loop: command, then events
+---
 
-1. `POST /command` with the console command line. The response comes back right away, after the frame is *sent*.
-2. The server answers asynchronously. Read the answers from `GET /events`, either by the `requestId` in `sent` (Trading only) or from the returned `cursor`.
+## 1. Quick start (copy and run)
 
 ```bash
-B=http://localhost:5180
+B=D:/TestFolder/binary-api/bapi.sh     # the control folder's bapi.sh (any path to it works)
 
-# Send a command
-curl -s -X POST $B/command -H 'Content-Type: application/json' -d '{"command":"oersub"}'
-# -> {"ok":true,"cursor":1234,"sent":[{"seq":1235,"conn":"TRD","type":"subscribe","requestId":"9f..."}],"output":["[TRD] [OER-SUB    ] request_id=9f... full snapshot"],...}
-
-# Wait up to 10 s for the server's response to that request
-curl -s "$B/events?requestId=9f...&wait=10"
-
-# Or: everything that arrived after the command, filtered
-curl -s "$B/events?after=1234&conn=TRD&type=order_execution_report,trading_ack&wait=10"
+$B status                              # 1. is it alive? both connected?
+$B exec mark DEMO start: first look    # 2. label what you are about to do
+$B exec csub                           # 3. subscribe to contracts -> note "cursor" in the reply
+$B events after=<cursor> type=contract limit=1 wait=15   # 4. wait for the server's answer
+$B checks                              # 5. any protocol anomalies?
+$B exec mark DEMO end                  # 6. close the label
 ```
 
-`Content-Type: application/json` is mandatory on `POST /command`. Requests that carry an `Origin` header are rejected.
+Expected for step 1, abridged:
 
-## Endpoints
+```json
+{"controlDirectory":"D:\\TestFolder\\binary-api","sessionDirectory":"D:\\TestFolder\\binary-api\\sessions\\20261204-062815Z",
+ "lastSeq":14,"pmd":{"connected":true,"wsSession":"b908eed2…","printFrames":true,"contracts":0},
+ "trading":{"connected":true,"wsSession":"29cd4227…","orders":0,"configurationLoaded":false}}
+```
 
-| Endpoint | Purpose |
-|---|---|
-| `GET /help` | Plain-text reference, including the full command list |
-| `GET /status` | Connection state, cache sizes, session directory, `lastSeq` |
-| `POST /command` | `{"command":"<line>"}` → `{ok, error, cursor, sent[], output[], quit}`; HTTP 400 when `ok` is false |
-| `GET /events` | Recorded frames: `after`, `conn` (`PMD`,`TRD`; markers always match), `type` (comma list), `dir` (`in`/`out`), `requestId`, `limit` (≤1000, default 100), `wait` (seconds, ≤60, long-poll) |
-| `GET /orders` | Latest execution report per order (requires `oersub`) |
-| `GET /contracts` | Cached contracts (requires `csub`); `?tradable=true` |
-| `GET /configuration` | User profile and portfolios (requires `cfgsub`) |
-| `GET /localview` | Rebuilt local view: frames per area and a per-book summary (revision, depth, best bid/ask, adds/updates/deletes); `?area=` filters |
-| `GET /localview?area=<id>&contract=<id>` | Full rebuilt book: bids high→low, asks low→high |
-| `GET /checks` | Consistency-check counters for the current WebSocket session and in total |
+---
 
-**Paging `/events`:** pass the returned `cursor` back as `after` to get only newer frames. When the filter matches nothing, `cursor` still advances past what was scanned. `/events` excludes heartbeats unless you ask for `type=heartbeat`. Memory holds only the most recent frames (`oldestSeqInMemory`). Older ones are on disk.
+## 2. Rules
 
-**Event shape.** Every line has `seq` (global order across both connections), `ts` (UTC, 100 ns resolution), `conn` (`PMD`/`TRD`), `dir`, `type`, `requestId` and `wsSession` (the WebSocket session id; it changes on every reconnect, so use it to split a recording into connection lifetimes).
+**MUST**
+- **Run `status` first** in every session. If `pmd.connected` or `trading.connected` is `false`, wait 5 s and retry before doing anything else.
+- **Bracket every scenario** with `exec mark <ID> start: <what>` and `exec mark <ID> end`. Analysis depends on these markers.
+- **Check `sent` in every `exec` reply.** `"ok":true` with `"sent":[]` means **nothing went over the wire** (for example "Not connected — frame dropped" in `output`). See [§6](#6-gotchas).
+- **Use `wait=` on `events`** instead of sleeping and polling.
+- **Report facts with evidence:** the `seq` numbers, `wsSession` and timestamps behind each claim.
 
-- **Frames** (`dir` = `in` / `out`):
-  - `frame` is the protobuf JSON mapping of the whole `ServerFrame` / `ClientFrame`. Field names are lowerCamelCase, enums are names, and int64 values are strings.
-  - Default values are written out. Proto3 `optional` fields are omitted when unset, so absent and default stay distinguishable.
-  - `bytes` is the wire size. `raw` holds the exact bytes in base64, with tokens redacted.
-  - `fragments` appears only when a frame arrived in more than one WebSocket fragment.
-  - `unknownFields: true` means the server sent fields that are not in our `.proto`, i.e. the implementation is ahead of the published schema.
-  - Unknown enum values show up as numbers.
-- **Lifecycle** (`dir` = `ctl`): the details are in `data`.
+**MUST NOT**
+- **No trading commands** (`order`, `modify`, `deac`, `badorder`, `badmodify`) unless the user explicitly asked. They place **real orders** on the configured environment.
+- **No `exec quit`** unless the user asked. It stops the client for everyone, and you cannot start it again.
+- **Never edit or delete** files in `sessions/`. They are the evidence.
+- **Never assume an interpretation is a rule.** The `check.*` findings are deviations from *assumptions* (see [§8](#8-consistency-checks)). Report them as observations.
 
-| `type` | Meaning |
-|---|---|
-| `sso.request` / `sso.token` / `sso.error` | Token fetch (`reason` connect/refresh); `sso.token` has decoded JWT header + claims, `expiresIn`, `scope`, timing. The token itself is never recorded |
-| `ws.connecting` | URL (incl. `autoHibe` / `abortExisting` query), request headers, deflate offer, attempt number |
-| `ws.open` / `ws.handshake-failed` | HTTP status, response headers (incl. negotiated `Sec-WebSocket-Extensions`), duration; failure includes the exception |
-| `ws.close-sent` / `ws.close` | Close frames; `ws.close.initiator` is `client` or `server`, with status code and description |
-| `ws.ended` | Why a connection lifetime ended (`endedBy`, final state, close status, `connectedForMs`) |
-| `ws.error`, `reconnect.wait`, `connection.stopped` | Failure that triggers a reconnect, then the back-off delay |
-| `ws.text-frame`, `frame.parse-error` | Payloads the spec does not allow (non-binary or unparseable), stored verbatim |
-| `scenario.mark` | Marker written by `mark <text>`; `conn` is `ALL` and the line is in both files |
-| `client.action`, `connection.held`, `connection.resumed` | Flow actions from `conn …` |
-| `contract.added` | Contract first seen in a delta, i.e. created while subscribed |
-| `contract.state-change` | Per-area state transition, or area added/removed. `viaSnapshot: true` means it was detected from a re-snapshot after reconnect, not as it happened |
-| `check.localview`, `check.contract` | Consistency finding, with `data.kind` and `data.details`. Only the first 50 per kind per WebSocket session are recorded; `/checks` has the full counts |
+---
 
-The schemas are in [Proto/](Proto/).
+## 3. bapi.sh reference
 
-## Commands (summary; `GET /help` is authoritative)
+```text
+bapi.sh exec <console command line…>      run a console command (table in §5)
+bapi.sh <command> [key=value …]           everything else
+```
 
-| PMD | Trading |
-|---|---|
-| `lvsub <areas>` / `lvunsub [areas]` local view order books (no areas = all) | `oersub [n]` / `oerunsub` order execution reports |
-| `dasub/daunsub` delivery areas | `ptsub [n]` / `ptunsub` private trades |
-| `csub/cunsub` contracts | `tlsub/tlunsub` throttling limits |
-| `tsub/tunsub` ticker | `cfgsub/cfgunsub` configuration / portfolios |
-| `pssub/psunsub <areas>` public statistics | `order [side= qty= price= contract= portfolio= area= market= tif= expire= state= text=]` |
-| `h2hsub/h2hunsub`, `atcsub/atcunsub <area[:conn,...]>` | `modify <id\|last> [qty= price= tif= expire= text=]`, `deac <id\|last>` |
+- stdout: the response body, JSON or text. stderr: `STATUS:<code>`.
+- **Exit codes:** `0` = 2xx, `1` = 400/404/500, `2` = timeout (client not running, or watching another folder).
+- Needs `python3` or `python`.
 
-`hb [pmd|trd]` sends a heartbeat.
+| Command | Parameters | Returns |
+|---|---|---|
+| `status` | none | connections, `wsSession`s, cache sizes, `lastSeq`, directories |
+| `exec` | the command line | `{ok, line, error, cursor, sent[], output[], quit}`; status 400 when `ok` is false |
+| `events` | `after` `conn` `type` `dir` `requestId` `limit` `wait` | `{cursor, oldestSeqInMemory, count, events[]}` |
+| `localview` | `area` (filter) | per-area frame counts plus a per-book summary |
+| `localview` | `area` + `contract` | the full rebuilt book (bids high→low, asks low→high); 404 if unknown |
+| `checks` | none | consistency-finding counters (`session` = current WebSocket, `total`) |
+| `contracts` | `tradable=true` | cached contracts (protobuf JSON array) |
+| `orders` | none | latest execution report per order (TRD, needs `oersub`) |
+| `configuration` | none | user profile and portfolios (TRD, needs `cfgsub`) |
+| `help` | none | full text reference, including every console command |
 
-**Connection flows and recording:**
+### `events` parameters
+
+| Key | Meaning | Default |
+|---|---|---|
+| `after` | Return only events with `seq` greater than this. Use the `cursor` you got back | `0` |
+| `conn` | `PMD`, `TRD`, or both comma-separated. Markers (`conn` `ALL`) always match | all |
+| `type` | Comma list of event types (§7), e.g. `local_view,contract` | all **except heartbeat** |
+| `dir` | `in` (server→client), `out` (client→server), `ctl` (lifecycle and analysis) | all |
+| `requestId` | Only events carrying this request id (TRD only) | none |
+| `limit` | 1–1000 | 100 |
+| `wait` | Seconds (≤60) to wait **until at least one match** arrives | 0 |
+
+**Paging:** call `events after=<cursor>` repeatedly, passing back the returned `cursor`. When nothing matches, `cursor` still advances past what was scanned. Memory holds about the last 5,000 events (`oldestSeqInMemory`). Anything older is in `sessions/…/*.ndjson`.
+
+**Large payloads:** a contract snapshot frame is over 1 MB. Use `limit=1` and extract fields with Python instead of reading the whole JSON:
+
+```bash
+$B events after=26 type=contract limit=1 wait=15 | python3 -c "
+import json,sys; e=json.load(sys.stdin)['events'][0]; c=e['frame']['contract']
+print(e['seq'], e['bytes'], e.get('fragments'), c['isSnapshot'], len(c['contracts']))"
+```
+
+---
+
+## 4. The core loop
+
+```text
+exec <command>  ──►  reply: ok, cursor, sent[]     (the frame was SENT; the server has not answered yet)
+      │
+      └──►  events after=<cursor> type=<expected> wait=<s>   ──►  the server's answer(s)
+            (TRD: events requestId=<sent[0].requestId> wait=<s>)
+```
+
+- **PMD frames have no request id.** Correlate by `cursor` plus `type`, then the order of `seq`.
+- **TRD frames echo `requestId`.** Use `events requestId=… wait=10`.
+- A **subscription answer** usually starts with snapshot frames (`isSnapshot: true`) followed by deltas (`isSnapshot: false`).
+
+Example, recorded on member test on 2026-12-04:
+
+```json
+$ bapi.sh exec csub
+{"ok":true,"line":"csub","error":null,"cursor":26,
+ "sent":[{"seq":27,"conn":"PMD","type":"subscribe","requestId":null}],
+ "output":["[PMD] [C-SUB      ] subscribed"],"quit":false}
+```
+
+The first `contract` event after cursor 26 was seq 28: **one snapshot frame of 1,120,515 bytes in 18 WebSocket fragments, holding 2,112 contracts** (399 tradable).
+
+---
+
+## 5. Console commands (for `exec`)
+
+**PMD (public market data)**
 
 | Command | Effect |
 |---|---|
-| `conn <pmd\|trd> close` | Graceful close (1000). The client reconnects immediately with a new `wsSession` |
-| `conn <pmd\|trd> abort` | Drops the socket without a close handshake, like a network failure. Reconnects after back-off |
-| `conn <pmd\|trd> hold` / `resume` | Closes and stays offline until `resume` |
-| `conn <pmd\|trd> refresh` | Fetches a new token and sends a token refresh frame now |
-| `mark <text>` | Writes a scenario marker into the recording |
-| `print [on\|off]` | Turns console printing of market data on or off. Recording is unaffected; turn it off for large subscriptions |
+| `csub` / `cunsub` | Contracts |
+| `lvsub <area …>` / `lvunsub [area …]` | Local view order books per delivery area (`lvunsub` with no areas = all) |
+| `dasub` / `daunsub` | Delivery areas (use this to discover area ids) |
+| `tsub` / `tunsub` | Ticker (public trades) |
+| `pssub <area …>` / `psunsub [area …]` | Public statistics |
+| `h2hsub` / `h2hunsub <area[:conn,…] …>` | Hub-to-hub capacities |
+| `atcsub` / `atcunsub <area[:conn,…] …>` | ATC capacities |
 
-The client does **not** resubscribe after a reconnect. Whether the server keeps subscriptions across sessions is one of the things to observe. Re-issue the subscriptions yourself when a scenario needs them.
+**Connection flows and recording**
 
-**Before trading:** run `csub`, `cfgsub` and `oersub`, then wait for their snapshots (`/status` shows the cache counts). `order` needs a tradable contract and a portfolio. `modify` and `deac` need the order in the OER cache.
+| Command | Effect |
+|---|---|
+| `conn pmd\|trd close` | Graceful close (code 1000). Auto-reconnects **immediately** with a **new `wsSession`** |
+| `conn pmd\|trd abort` | Kills the socket without a close handshake (simulated network failure). Reconnects after back-off (1 s, doubling to 30 s) |
+| `conn pmd\|trd hold` | Closes and **stays disconnected**… |
+| `conn pmd\|trd resume` | …until resumed |
+| `conn pmd\|trd refresh` | Fetches a new token and sends a token-refresh frame now |
+| `mark <text>` | Scenario marker in the recording (`type` `scenario.mark`) |
+| `print on\|off` | Console printing of market data. Recording is unaffected. Use `off` for large subscriptions |
+| `hb [pmd\|trd]` | Sends a heartbeat frame |
 
-**Reading results:** a `trading_ack` tells you whether a request was accepted or rejected (`frame.tradingAck.acks[].state`, `requestErrors`). The `order_execution_report` frames that follow carry the order's state.
+**Trading. Only when the user asks.**
 
-## Persisted recordings
+| Command | Effect |
+|---|---|
+| `oersub [n]` / `oerunsub` | Order execution reports |
+| `ptsub [n]` / `ptunsub` | Private trades |
+| `cfgsub` / `cfgunsub` | Configuration and portfolios |
+| `tlsub` / `tlunsub` | Throttling limits |
+| `order [k=v …]` | Enters an order. Keys: `side qty price contract portfolio area market tif expire state text`. Defaults: SELL LIMIT GFS qty=3000 price=2500 on a random tradable contract. Needs `csub`, `cfgsub` and `oersub` first |
+| `modify <id\|last> [k=v …]` / `deac <id\|last>` | Modifies or deactivates a cached order |
+| `badorder` / `badmodify` | Deliberately invalid requests (error-path demos) |
 
-Each run writes to `sessions/<yyyyMMdd-HHmmss>Z/` under the working directory. `GET /status` returns the exact path in `sessionDirectory`.
+---
 
-- `pmd.ndjson`, `trd.ndjson`: every frame in both directions, one JSON object per line, in the same shape as `/events`. Tokens are redacted.
-- `console.log`: everything printed to the console.
-- `session.json`: start time, tool and runtime versions, and the settings used, with secrets redacted.
-- `schema/`: the `.proto` sources compiled into this build plus `schema.pb`, a FileDescriptorSet. To decode any `raw` value: `base64 -d | protoc --decode=nps.intraday.trading.v2.ServerFrame --descriptor_set_in=schema/schema.pb` (PMD frames use package `nps.intraday.pmd.v2`; outgoing frames are `ClientFrame`).
+## 6. Gotchas
 
-Use these files for anything older than the in-memory window, or for offline analysis (`grep`, `jq`).
+| Situation | What it means / what to do |
+|---|---|
+| `"ok":true` but `"sent":[]` | Nothing was sent. `output` says why, usually "Not connected — frame dropped". Check `status`, wait, retry |
+| `ok:false`, `error:"Unknown command…"` | Typo. Run `bapi.sh help` |
+| **After any reconnect, nothing arrives** | The client does **not** resubscribe automatically, by design. Re-issue the subscriptions. Whether the server kept them is itself a finding |
+| `wsSession` changed between two `status` calls | A reconnect happened. Look for `ws.ended`, `ws.close` and `ws.error` events to see why |
+| `bapi.sh` exits 2 (TIMEOUT) | The client is not running or watches another folder. Tell the user; do not try to start it |
+| `events` returns `count:0` after `wait` | Nothing matching arrived in time. Widen `type`, drop filters, or check `status` |
+| Event data looks truncated in the console | The console is not the source of truth. Use `events` or the `.ndjson` files |
+| `localview area=X contract=Y` gives 404 | Not subscribed to that area, no snapshot yet, or the wrong contract id. Use `localview area=X` to list books |
+| Numbers in frames are strings, e.g. `"contractId":"5"` | Protobuf JSON writes int64 values as strings. Convert before comparing |
+| `type` filter returns nothing | Types use snake_case (`local_view`, not `localView`); the frame's own fields use camelCase |
 
-## Scenario catalogue: contracts, local view, connection flows
+---
 
-Wrap every scenario in markers: `mark <ID> start: <description>` before it and `mark <ID> end` after it. Wait long enough for the effect: use `/events?...&wait=` or watch `/localview`. Afterwards run the report (next section).
+## 7. Event model
 
-**Contracts**
-- **C1 Contract snapshot:** `csub`. Record the snapshot size and frame count, the time to the first frame, and when deltas start.
-- **C2 Lifecycle:** stay subscribed across a delivery-period boundary. Collect `contract.state-change` (ACTI→HIBE→IACT…), `contract.added`, and `updatedAt` behaviour.
-- **C3 Resubscribe:** `cunsub`, then `csub`. Is a full snapshot sent again? Is it identical?
-- **C4 Duplicate:** `csub` twice without `cunsub`. Error, a second snapshot, or nothing?
+Every event (in `events` replies and in the `.ndjson` files) has these fields:
 
-**Local view**
-- **L1 Single area:** `lvsub <area>`. Snapshot burst (frames, bytes, span), then delta cadence, then revision behaviour (`/checks`: `revision-gap` or `revision-not-increasing`).
-- **L2 Multiple areas:** `lvsub 10 11 12`. One snapshot per area or interleaved? Ordering?
-- **L3 Add an area:** with L1 active, `lvsub <other>`. Is the existing area re-snapshotted?
-- **L4 Partial and full unsubscribe:** `lvunsub <one>`, then `lvunsub`. Do frames stop? Is there any confirmation?
-- **L5 Invalid area:** `lvsub 99999`. Error frame, close, or silence?
-- **L6 Book integrity over time:** keep L1 running and periodically compare `/localview?area=&contract=` with the business expectation. Watch `crossed-book`, `delete-unknown-order` and `order-on-both-sides`. Count how often an order is updated in place (`updates`) versus deleted and re-added.
+| Field | Meaning |
+|---|---|
+| `seq` | Global order across both connections. Use it for ordering and as `after` |
+| `ts` | UTC ISO-8601, 100 ns resolution |
+| `conn` | `PMD`, `TRD`, or `ALL` (markers and control requests) |
+| `dir` | `in` = server→client frame, `out` = client→server frame, `ctl` = lifecycle or analysis event |
+| `type` | Payload or event type (lists below) |
+| `requestId` | TRD request id, or `null` |
+| `wsSession` | WebSocket session id. **It changes on every reconnect**, so use it to split connection lifetimes |
 
-**Connection flows (PMD)**
-- **F1 Graceful close:** `conn pmd close`. Server close frame, reconnect, new `wsSession`. Are subscriptions gone? Check for frames before you resubscribe.
-- **F2 Network drop:** `conn pmd abort`, then the same questions as F1. Compare the `ws.ended` and `ws.error` details.
-- **F3 Outage:** `conn pmd hold`, wait N minutes, `conn pmd resume`, resubscribe. How do snapshots differ from before (`contract.state-change` with `viaSnapshot`)?
-- **F4 Token refresh:** `conn pmd refresh`. Any server response or ack? Is the stream uninterrupted?
-- **F5 Idle client:** subscribe and never send heartbeats. Does the server ever close? Compare the advertised `heartbeatIntervalMs` with the actual cadence.
-- **F6 Natural token expiry:** leave it running past the token lifetime (`sso.token.validTo`). The automatic refresh happens 5 min before expiry.
+**Frames** (`dir` `in` or `out`) also carry:
+- **`frame`:** the full protobuf message as JSON. Fields are camelCase, enums are names (unknown enum values appear as numbers), int64 values are strings, and defaults are written out. Proto3 `optional` fields are omitted when unset, so "absent" and "zero" stay distinguishable.
+- **`bytes`:** payload size, after decompression.
+- **`raw`:** the exact bytes in base64, for replay. Tokens are redacted.
+- **`fragments`:** only present when the frame arrived in more than one WebSocket fragment.
+- **`unknownFields: true`:** the server sent fields that are **not in our .proto**. Always report this.
 
-## Session report
+**Lifecycle and analysis events** (`dir` `ctl`) carry `data`.
 
-`python tools/session_report.py <session-dir> [--conn PMD] > report.md` produces a markdown summary:
-- connection and flow timeline (lifecycle, markers, subscribe, connected, error);
+**Frame types**
+- **PMD in:** `connected` `error` `heartbeat` `local_view` `delivery_area` `contract` `ticker` `h2h_capacity` `public_statistic` `atc_capacity`
+- **TRD in:** `connected` `error` `trading_ack` `heartbeat` `order_execution_report` `private_trade` `statistic` `throttling_limit` `configuration`
+- **Out:** `subscribe` `unsubscribe` `heartbeat` `token_refresh` `trading_request` (TRD)
+
+**ctl types**
+
+| `type` | `data` highlights |
+|---|---|
+| `scenario.mark` | `text`. Written by `exec mark` |
+| `control.request` | `id`, `request`. Every bapi request you make (provenance) |
+| `control.started` | the control folder path |
+| `sso.request` / `sso.token` / `sso.error` | `reason` (connect, refresh, manual-refresh), `durationMs`, `expiresIn`, `validTo`, JWT `claims`. The token itself is never stored |
+| `ws.connecting` | `attempt`, `isReconnect`, `url`, request headers, deflate offer |
+| `ws.open` / `ws.handshake-failed` | `httpStatus`, `responseHeaders`, `durationMs`; on failure an `error` |
+| `ws.close-sent` / `ws.close` | `initiator` (client or server), `status`, `statusName`, `description` |
+| `ws.ended` | `endedBy`, `state`, `closeStatus`, `connectedForMs` |
+| `ws.error` / `reconnect.wait` / `connection.stopped` | the exception, the back-off `delayMs`, the final attempt count |
+| `ws.text-frame` / `frame.parse-error` | non-spec payloads, stored verbatim |
+| `client.action` / `connection.held` / `connection.resumed` | `conn …` actions |
+| `contract.added` | a contract created while subscribed (first seen in a delta) |
+| `contract.state-change` | `contractId`, `area`, `from` → `to`, `openAt`, `closedAt`, `viaSnapshot` (true = detected after a reconnect, not live) |
+| `check.localview` / `check.contract` | `kind`, `occurrence`, `details`. See §8 |
+
+---
+
+## 8. Consistency checks
+
+The client rebuilds local view books and tracks contracts live. It flags anything that contradicts these **assumptions**. The assumptions are unverified; finding out whether they hold is the point.
+
+| Check | Assumption it tests |
+|---|---|
+| `localview.delta-before-snapshot` | Deltas for an area come only after its snapshot |
+| `localview.revision-gap` / `revision-not-increasing` | Per book, `revisionNo` increases by exactly 1 per delta |
+| `localview.snapshot-revision-regressed` | A new snapshot never goes back in revision |
+| `localview.snapshot-split-across-frames` | One contract's snapshot fits in one frame (reported when it does not) |
+| `localview.delete-unknown-order` | `quantity = 0` only deletes orders we know about |
+| `localview.deleted-order-in-snapshot` | Snapshots never contain deleted orders |
+| `localview.order-on-both-sides` | An order id is either buy or sell, never both |
+| `localview.crossed-book` | Best bid < best ask |
+| `localview.unknown-contract` | Every local view contract exists on the contract stream (only checked after `csub`) |
+| `contract.delta-before-snapshot` | Contract deltas come only after the contract snapshot |
+| `contract.updated-at-regressed` | `updatedAt` never goes backwards |
+| `contract.redundant-update` | A delta always changes something |
+
+- **Recording cap:** only the first 50 findings per kind per `wsSession` are recorded as events. `bapi.sh checks` shows the full counts.
+- **Observed, not checked:** order updates in place (`updates`) versus delete and re-add (`deletes` + `adds`). `localview` reports them per book.
+
+---
+
+## 9. Scenario procedure
+
+Run every scenario like this:
+
+1. `status` → note `lastSeq` and both `wsSession` values.
+2. `exec mark <ID> start: <one-line goal>`
+3. Run the actions. After each `exec`, check `sent`, then `events after=<cursor> type=… wait=…`.
+4. Watch long enough to see the effect. Use `checks` and `localview` for state.
+5. `exec mark <ID> end`
+6. Write the findings using the template in §11.
+
+### Catalogue: contracts, local view, connection flows
+
+| ID | Do | Answer these questions |
+|---|---|---|
+| **C1** | `csub` | Snapshot frames/bytes/fragments, latency to the first frame, when do deltas start? |
+| **C2** | Stay subscribed across a delivery-period boundary | `contract.state-change` sequence (ACTI→HIBE→IACT…), `contract.added`, `updatedAt` behaviour |
+| **C3** | `cunsub`, then `csub` | Is the full snapshot sent again? Is it identical? |
+| **C4** | `csub` twice, without `cunsub` | Error, a second snapshot, or nothing? |
+| **L1** | `print off`, `lvsub <area>` | Snapshot burst size and span, delta cadence, revision behaviour (`checks`) |
+| **L2** | `lvsub <a> <b> <c>` | One snapshot per area, or interleaved? Ordering? |
+| **L3** | L1 active, then `lvsub <other>` | Is the existing area re-snapshotted? |
+| **L4** | `lvunsub <one>`, then `lvunsub` | Do frames stop? Any confirmation frame? |
+| **L5** | `lvsub 99999` | Error frame, close, or silence? |
+| **L6** | Keep L1 running, sample `localview area= contract=` | `crossed-book`, `delete-unknown-order`, `order-on-both-sides`; updates in place vs delete+add |
+| **F1** | `conn pmd close` | Server close frame? New `wsSession`? Subscriptions gone (no frames until resubscribe)? |
+| **F2** | `conn pmd abort` | Same as F1; compare `ws.ended` and `ws.error` |
+| **F3** | `conn pmd hold`, wait N min, `conn pmd resume`, resubscribe | Re-snapshot differences (`contract.state-change` with `viaSnapshot`) |
+| **F4** | `conn pmd refresh` | Any server response? Is the stream uninterrupted? |
+| **F5** | Subscribe and never send `hb` | Does the server ever close? Advertised vs actual heartbeat (30 s observed) |
+| **F6** | Run past the token lifetime | Automatic refresh 5 min before `validTo`. Any disruption? |
+
+Find area ids with `exec dasub`, then `events type=delivery_area limit=1 wait=10`.
+
+---
+
+## 10. Recordings and analysis
+
+`status.sessionDirectory`, e.g. `D:\TestFolder\binary-api\sessions\20261204-062815Z\`, contains:
+
+| File | Content |
+|---|---|
+| `pmd.ndjson`, `trd.ndjson` | Every event, one JSON per line, the same shape as `events`. Markers and control requests appear in both |
+| `console.log` | Console output with timestamps |
+| `session.json` | Start time, versions, settings (secrets redacted) |
+| `schema/` | The exact `.proto` files plus `schema.pb` (FileDescriptorSet) |
+
+**Summary report.** Standard-library Python, safe to run at any time, including while the client is running:
+
+```bash
+python3 D:/TestFolder/binary-api/session_report.py <sessionDirectory> > report.md
+python3 D:/TestFolder/binary-api/session_report.py <sessionDirectory> --conn PMD --timeline-limit 200
+```
+
+The report contains:
+- the timeline (lifecycle, markers, subscribe, connected, error);
 - frame statistics (snapshot/delta, bytes, fragments, unknown fields);
-- per-subscription response latency and snapshot burst;
+- per-subscription latency and snapshot burst;
 - heartbeat cadence;
 - local view per area;
 - contract transitions;
-- consistency-check findings.
+- check findings.
 
-It needs only the Python standard library.
-
-## Starting it headless
-
-Only start it if the user asked you to. Credentials must already be in `appsettings.local.json`.
+**Ad-hoc queries:**
 
 ```bash
-dotnet run --project NPS.ID.PublicApi.BinaryApiClient < /dev/null > client.out 2>&1 &
+grep '"type":"scenario.mark"' pmd.ndjson                         # find scenario boundaries (seq)
+python3 -c "import json;[print(e['seq'],e['type']) for e in map(json.loads,open('pmd.ndjson')) if 120<e['seq']<300]"
 ```
 
-With stdin closed, the client keeps running and takes commands only through the control API. Stop it with `{"command":"quit"}`.
+**Decoding `raw` bytes:**
+
+```bash
+echo <raw> | base64 -d | protoc --decode=nps.intraday.pmd.v2.ServerFrame --descriptor_set_in=schema/schema.pb
+```
+
+TRD frames use `nps.intraday.trading.v2`. Outgoing frames are `ClientFrame`.
+
+---
+
+## 11. Reporting template
+
+```markdown
+### <ID> <title>  (wsSession <8 chars>, seq <from>–<to>)
+**Did:** exec csub at seq 27 (ts …)
+**Observed:**
+- <fact> — evidence: seq 28, bytes 1,120,515, fragments 18, 2,112 contracts
+- checks: <none | kind × count, first seq>
+**Answer to the scenario questions:** …
+**Deviation from documentation / assumptions:** <none | what, evidence>
+**Open questions / follow-ups:** …
+```
+
+Keep observations (what the data shows) separate from interpretation (what it probably means).
+
+---
+
+## 12. Operator notes (humans)
+
+- **Start:** `dotnet run --project NPS.ID.PublicApi.BinaryApiClient`, interactive. Headless: `… < /dev/null > client.out 2>&1 &`. In headless mode it keeps running and takes commands from the control folder only.
+- **Configuration** (`BinaryApi` section, usually in the git-ignored `appsettings.local.json`):
+  - `Username` and `Password`.
+  - `Control:Directory`: the control folder. The `BINARY_API_CONTROL_DIR` environment variable overrides it.
+  - `Recording:Directory`: where sessions are written.
+  - `Pmd:PrintFrames`.
+  - `Trading:AutoHibe` and `Trading:AbortExisting`.
+- **Installed on startup** into the control folder: `bapi.sh`, `README.md` (this guide) and `session_report.py`. All three are overwritten on every start.
+- **Protocol** (for writing your own client):
+  1. Write `requests/<id>.tmp`, then rename it to `requests/<id>.json`. The body is `{"command":"…", …}`.
+  2. The client claims it as `.work`, writes `responses/<id>.out`, then `responses/<id>.status` last, and renames the request to `.done`.
