@@ -17,7 +17,8 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Connection;
 /// Test hooks: read throttling (slow/pause), token error paths (refresh bad/skip) and raw frame injection.
 /// </summary>
 public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient, FrameRecorder recorder,
-    ReconnectSettings? globalReconnect = null, ReconnectSettings? connectionReconnect = null, LoginCounter? logins = null)
+    ReconnectSettings? globalReconnect = null, ReconnectSettings? connectionReconnect = null, LoginCounter? logins = null,
+    SilenceSettings? silenceSettings = null)
 {
     private static readonly TimeSpan TokenRefreshBuffer = TimeSpan.FromMinutes(5);
 
@@ -39,6 +40,19 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     private string? _lastOpenedSession;
     private string? _previousOpenedSession;
     private volatile bool _resumedPending;
+
+    // Silence check (R-33): the receive time of the last inbound message of any kind, per session.
+    private readonly SilenceSettings _silenceDefaults = silenceSettings ?? new SilenceSettings();
+    private bool? _silenceEnabled;
+    private bool? _silenceReconnect;
+    private long _lastInboundTicks;
+    private long _silenceThresholdMs = -1;
+    private volatile bool _silenceArmed;
+    private volatile bool _silenceOpen;
+    private int _silenceSessionEpisodes;
+    private int _silenceTotalEpisodes;
+    private long _lastFrameSeq;
+    private string? _lastFrameType;
 
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private ClientWebSocket? _ws;
@@ -82,6 +96,14 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// <summary>Recording seq of the frame currently being handled.</summary>
     protected long CurrentFrameSeq { get; set; }
 
+    /// <summary>Remembers the inbound frame just recorded (its seq and type), for the silence check.</summary>
+    protected void NoteFrame(RecordedEvent evt)
+    {
+        CurrentFrameSeq = evt.Seq;
+        _lastFrameSeq = evt.Seq;
+        _lastFrameType = evt.Type;
+    }
+
     /// <summary>Access token of the current WebSocket (the latest one sent).</summary>
     protected string? CurrentToken => _currentToken;
 
@@ -100,6 +122,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
                 receiveBufferBytes = ReceiveBufferBytes,
                 deflate = Deflate,
                 backoff = BackoffStatus(),
+                silence = SilenceStatus(),
                 autoResubscribe = SupportsResubscribe ? AutoResubscribe : (bool?)null,
                 desiredSubscriptions = SupportsResubscribe ? DesiredItems() : null,
             };
@@ -191,7 +214,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         var unknownFields = _discardingParser.ParseFrom(raw).CalculateSize() != frame.CalculateSize();
 
         var evt = recorder.Record(LogPrefix, "in", frame, new FrameMeta(raw, fragments, _wsSession, unknownFields));
-        CurrentFrameSeq = evt.Seq;
+        NoteFrame(evt);
         await OnFrameAsync(frame, ct);
     }
 
@@ -429,6 +452,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// pause &lt;s&gt; — stop reading for this many seconds, once.
     /// rcvbuf &lt;bytes&gt; — fixed TCP receive buffer from the next connection (0 = OS default).
     /// deflate on|off — offer permessage-deflate from the next connection.
+    /// silence on|off | silence reconnect on|off — silence check switch (R-33).
     /// resub on|off|now|show — automatic resubscribe after a reconnect (R-31; pmd, pmd2, stomp).
     /// backoff [max=&lt;ms&gt; attempts=&lt;n&gt; initial=&lt;ms&gt; reset=&lt;ms&gt; jitter=&lt;pct&gt; throttled=&lt;ms&gt; loginonce=&lt;ms&gt;] — show / change the reconnect back-off (R-32).
     /// </summary>
@@ -519,6 +543,9 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             case "resub":
                 return await ResubControlAsync(args, ct);
 
+            case "silence":
+                return SilenceControl(args);
+
             case "backoff":
             {
                 if (args.Length > 0) _backoff.Apply(args);
@@ -529,8 +556,139 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             }
 
             default:
-                throw new ArgumentException($"Unknown action '{action}'. Use close|abort|hold|resume|refresh|slow|pause|rcvbuf|deflate|backoff|resub.");
+                throw new ArgumentException($"Unknown action '{action}'. Use close|abort|hold|resume|refresh|slow|pause|rcvbuf|deflate|backoff|resub|silence.");
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Silence check (R-33)
+    // -------------------------------------------------------------------------
+
+    /// <summary>Silence threshold before the <c>connected</c> frame is known: 30 s × multiplier (STOMP: StompSilenceMs).</summary>
+    protected virtual long DefaultSilenceThresholdMs => (long)(30000 * _silenceDefaults.Multiplier);
+
+    /// <summary>Whether <c>check.silence</c> events are recorded (record-only).</summary>
+    public bool SilenceEnabled => _silenceEnabled ?? _silenceDefaults.Enabled;
+
+    /// <summary>Whether a detected silence aborts the socket and reconnects.</summary>
+    public bool SilenceReconnect => _silenceReconnect ?? _silenceDefaults.Reconnect;
+
+    /// <summary>Silence episodes in the current WebSocket session and since start, for <c>checks</c>.</summary>
+    public (int Session, int Total) SilenceEpisodes => (_silenceSessionEpisodes, _silenceTotalEpisodes);
+
+    /// <summary>The server's <c>connected</c> (PMD, PMD2, TRD): threshold = multiplier × its heartbeat interval; starts the clock.</summary>
+    protected void ArmSilenceFromHeartbeat(int heartbeatIntervalMs) =>
+        ArmSilence((long)((heartbeatIntervalMs > 0 ? heartbeatIntervalMs : 30000) * _silenceDefaults.Multiplier));
+
+    /// <summary>Starts the silence clock for this session with a fixed threshold.</summary>
+    protected void ArmSilence(long thresholdMs)
+    {
+        _silenceThresholdMs = thresholdMs;
+        Interlocked.Exchange(ref _lastInboundTicks, DateTime.UtcNow.Ticks);
+        _silenceArmed = true;
+    }
+
+    private long SilenceThresholdMs => _silenceThresholdMs >= 0 ? _silenceThresholdMs : DefaultSilenceThresholdMs;
+
+    private object SilenceStatus()
+    {
+        var last = Interlocked.Read(ref _lastInboundTicks);
+        return new
+        {
+            enabled = SilenceEnabled,
+            thresholdMs = SilenceThresholdMs,
+            reconnect = SilenceReconnect,
+            openEpisode = _silenceOpen,
+            lastInboundAgoMs = _silenceArmed && last > 0 ? (long?)((DateTime.UtcNow.Ticks - last) / TimeSpan.TicksPerMillisecond) : null,
+        };
+    }
+
+    private string SilenceControl(string[] args)
+    {
+        const string usage = "Usage: conn <pmd|trd|pmd2|stomp> silence on|off | silence reconnect on|off";
+        static bool OnOff(string? v) => v?.ToLowerInvariant() switch
+        {
+            "on" => true,
+            "off" => false,
+            _ => throw new ArgumentException(usage),
+        };
+
+        if (args.Length == 2 && args[0].Equals("reconnect", StringComparison.OrdinalIgnoreCase))
+        {
+            _silenceReconnect = OnOff(args[1]);
+            return $"silence reconnect {(SilenceReconnect ? "on" : "off")}";
+        }
+        if (args.Length == 1)
+        {
+            _silenceEnabled = OnOff(args[0]);
+            return $"silence check {(SilenceEnabled ? "on" : "off")} (record-only)";
+        }
+        throw new ArgumentException(usage);
+    }
+
+    /// <summary>True while the operator is making a gap on purpose: not connected, held, paused or slowed.</summary>
+    private bool SilenceSuppressed() =>
+        !IsConnected || _held || Interlocked.Read(ref _pauseUntilTicks) > DateTime.UtcNow.Ticks || _slowMs > 0;
+
+    private async Task SilenceLoopAsync(ClientWebSocket ws, string sessionId, CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                if (!_silenceArmed || !SilenceEnabled) continue;
+
+                if (SilenceSuppressed())
+                {
+                    // The gap is the operator's: restart the clock when the condition ends.
+                    if (!_silenceOpen) Interlocked.Exchange(ref _lastInboundTicks, DateTime.UtcNow.Ticks);
+                    continue;
+                }
+
+                if (_silenceOpen) continue;
+                var silentMs = (DateTime.UtcNow.Ticks - Interlocked.Read(ref _lastInboundTicks)) / TimeSpan.TicksPerMillisecond;
+                var threshold = SilenceThresholdMs;
+                if (silentMs < threshold) continue;
+
+                _silenceOpen = true;
+                _silenceSessionEpisodes++;
+                _silenceTotalEpisodes++;
+                LogError("SILENCE", $"nothing received for {silentMs / 1000.0:0.#}s (threshold {threshold / 1000.0:0.#}s)");
+                recorder.RecordControl(LogPrefix, "check.silence", sessionId, new
+                {
+                    conn = LogPrefix,
+                    wsSession = sessionId,
+                    silentForMs = silentMs,
+                    thresholdMs = threshold,
+                    lastFrameSeq = _lastFrameSeq,
+                    lastFrameType = _lastFrameType,
+                });
+
+                if (SilenceReconnect)
+                {
+                    recorder.RecordControl(LogPrefix, "reconnect.silence", sessionId,
+                        new { conn = LogPrefix, wsSession = sessionId, silentForMs = silentMs });
+                    _endReason = "silence";
+                    ws.Abort();
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private void EndSilenceEpisode(long previousTicks, long receivedTicks)
+    {
+        if (!_silenceOpen) return;
+        _silenceOpen = false;
+        recorder.RecordControl(LogPrefix, "check.silence-ended", _wsSession, new
+        {
+            conn = LogPrefix,
+            wsSession = _wsSession,
+            silentForMs = (receivedTicks - previousTicks) / TimeSpan.TicksPerMillisecond,
+            firstFrameSeq = _lastFrameSeq,
+        });
     }
 
     // -------------------------------------------------------------------------
@@ -893,6 +1051,9 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         }
 
         _ws = webSocket;
+        _silenceArmed = false;
+        _silenceOpen = false;
+        _silenceSessionEpisodes = 0;
         _sessionCount++;
         _previousOpenedSession = _lastOpenedSession;
         _lastOpenedSession = sessionId;
@@ -914,6 +1075,8 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         var refreshTask = TokenRefreshLoopAsync(linkedCts.Token);
         var tasks = new List<Task> { receiveTask, refreshTask };
         tasks.AddRange(StartConnectionLoops(linkedCts.Token));
+
+        _ = Task.Run(() => SilenceLoopAsync(webSocket, sessionId, linkedCts.Token), CancellationToken.None);
 
         // A connection that stays open ResetAfterMs resets the attempt counter (R-32) while it is still open.
         _ = Task.Delay(_backoff.ResetAfterMs, linkedCts.Token).ContinueWith(
@@ -1063,7 +1226,10 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             }
             while (!result.EndOfMessage);
 
+            var receivedAt = DateTime.UtcNow.Ticks;
+            var previous = Interlocked.Exchange(ref _lastInboundTicks, receivedAt);
             await OnMessageAsync(message.ToArray(), result.MessageType, fragments, ct);
+            EndSilenceEpisode(previous, receivedAt);
         }
     }
 

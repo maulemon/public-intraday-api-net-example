@@ -19,7 +19,7 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Stomp;
 /// are parsed.</para>
 /// </summary>
 public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClient, FrameRecorder recorder, LoginCounter? logins = null)
-    : WebSocketConnection("STOMP", ssoClient, recorder, settings.Reconnect, settings.Stomp.Reconnect, logins)
+    : WebSocketConnection("STOMP", ssoClient, recorder, settings.Reconnect, settings.Stomp.Reconnect, logins, settings.Silence)
 {
     private const string AuthHeader = "X-AUTH-TOKEN";
     private const string Redacted = "<redacted>";
@@ -52,6 +52,8 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
 
     /// <summary>STOMP counts a login when the CONNECT frame is sent, not at the WebSocket upgrade (R-32).</summary>
     protected override bool CountsLoginOnUpgrade => false;
+
+    protected override long DefaultSilenceThresholdMs => settings.Silence.StompSilenceMs;
 
     protected override MessageParser FrameParser => Google.Protobuf.WellKnownTypes.Empty.Parser; // unused
 
@@ -162,7 +164,7 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
                 return;
 
             case 'h':
-                Recorder.RecordCustomFrame(LogPrefix, "in", "heartbeat", WsSession, raw.Length, fragments, "{\"sockjs\":\"h\"}");
+                NoteFrame(Recorder.RecordCustomFrame(LogPrefix, "in", "heartbeat", WsSession, raw.Length, fragments, "{\"sockjs\":\"h\"}"));
                 return;
 
             case 'c':
@@ -209,12 +211,13 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
 
         var bytes = framesInMessage == 1 ? wsBytes : Encoding.UTF8.GetByteCount(frameText);
         var evt = Recorder.RecordCustomFrame(LogPrefix, "in", type, WsSession, bytes, fragments, payload.ToJsonString());
-        CurrentFrameSeq = evt.Seq;
+        NoteFrame(evt);
 
         switch (command)
         {
             case "CONNECTED":
                 _stompConnected = true;
+                ArmSilence(settings.Silence.StompSilenceMs);
                 Log("CONNECTED", $"version={headers.GetValueOrDefault("version")} heart-beat={headers.GetValueOrDefault("heart-beat")}");
                 await HandleConnectedAsync(ct);
                 break;

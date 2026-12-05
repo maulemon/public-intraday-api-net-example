@@ -37,4 +37,9 @@ public sealed class Connections(PmdClient pmd, TradingClient trading, PmdClient 
     public bool IsOptional(WebSocketConnection c) => ReferenceEquals(c, Pmd2) || ReferenceEquals(c, Stomp);
 
     public IEnumerable<PmdClient> PmdClients => [Pmd, Pmd2];
+
+    /// <summary>Silence episodes per connection (R-33): this WebSocket session and since start.</summary>
+    public IReadOnlyDictionary<string, object> SilenceCounters() =>
+        new[] { (WebSocketConnection)Pmd, Trading, Pmd2, Stomp }.ToDictionary(c => c.LogPrefix,
+            c => (object)new { session = c.SilenceEpisodes.Session, total = c.SilenceEpisodes.Total });
 }

@@ -37,6 +37,25 @@ public class BinaryApiSettings
 
     /// <summary>Global reconnect back-off settings (R-32); <c>Pmd</c>, <c>Trading</c> and <c>Stomp</c> can override key by key.</summary>
     public ReconnectSettings Reconnect { get; set; } = new();
+
+    /// <summary>Silence check: records when an open socket receives nothing for too long (R-33).</summary>
+    public SilenceSettings Silence { get; set; } = new();
+}
+
+/// <summary>Silence check (R-33): no inbound message of any kind (data, heartbeat, error, SockJS <c>h</c>) for too long.</summary>
+public class SilenceSettings
+{
+    /// <summary>Record <c>check.silence</c> events. Record-only: it does not change what the client sends.</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>PMD, PMD2, TRD: threshold = Multiplier × the <c>heartbeat_interval_ms</c> of the <c>connected</c> frame (30000 if 0 or missing).</summary>
+    public double Multiplier { get; set; } = 2.0;
+
+    /// <summary>STOMP threshold (the server's heart-beat is 0,0; SockJS <c>h</c> frames, about every 25 s, count as frames).</summary>
+    public int StompSilenceMs { get; set; } = 60000;
+
+    /// <summary>When true a detected silence aborts the socket and reconnects through the normal back-off (<c>reason: silence</c>).</summary>
+    public bool Reconnect { get; set; }
 }
 
 /// <summary>

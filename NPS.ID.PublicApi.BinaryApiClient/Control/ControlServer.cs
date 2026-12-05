@@ -210,6 +210,7 @@ public sealed class ControlServer(
                 {
                     pmd = pmd.Checks.Snapshot(),
                     pmd2 = connections.Pmd2.IsRunning ? connections.Pmd2.Checks.Snapshot() : null,
+                    silence = connections.SilenceCounters(),
                     emitLimitPerSession = CheckReporter.EmitLimit,
                 }), null);
 

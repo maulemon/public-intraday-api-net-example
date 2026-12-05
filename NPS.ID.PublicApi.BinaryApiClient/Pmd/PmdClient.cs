@@ -11,7 +11,7 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Pmd;
 /// </summary>
 public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, FrameRecorder recorder, string conn = "PMD",
     LoginCounter? logins = null)
-    : WebSocketConnection(conn, ssoClient, recorder, settings.Reconnect, settings.Pmd.Reconnect, logins)
+    : WebSocketConnection(conn, ssoClient, recorder, settings.Reconnect, settings.Pmd.Reconnect, logins, settings.Silence)
 {
     /// <summary>Live frame rates per type and delivery area (R-06).</summary>
     public RateMeter Rates { get; } = new();
@@ -86,6 +86,7 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
         {
             case ServerFrame.PayloadOneofCase.Connected:
                 Log("CONNECTED", $"heartbeat_interval_ms={serverFrame.Connected.HeartbeatIntervalMs}");
+                ArmSilenceFromHeartbeat(serverFrame.Connected.HeartbeatIntervalMs);
                 await HandleConnectedAsync(ct);
                 break;
 

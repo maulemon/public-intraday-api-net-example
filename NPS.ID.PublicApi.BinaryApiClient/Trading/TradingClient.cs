@@ -12,7 +12,7 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Trading;
 /// server echoes on the resulting TradingAck / first snapshot / error frames.
 /// </summary>
 public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClient, FrameRecorder recorder, LoginCounter? logins = null)
-    : WebSocketConnection("TRD", ssoClient, recorder, settings.Reconnect, settings.Trading.Reconnect, logins)
+    : WebSocketConnection("TRD", ssoClient, recorder, settings.Reconnect, settings.Trading.Reconnect, logins, settings.Silence)
 {
     private static readonly TimeSpan AutoHibeHeartbeatInterval = TimeSpan.FromSeconds(1);
 
@@ -76,6 +76,7 @@ public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClien
                 var c = serverFrame.Connected;
                 Log("CONNECTED",
                     $"heartbeat_interval_ms={c.HeartbeatIntervalMs} auto_hibe={c.AutoHibe} abort_existing={c.AbortExisting}");
+                ArmSilenceFromHeartbeat(c.HeartbeatIntervalMs);
                 break;
             }
 

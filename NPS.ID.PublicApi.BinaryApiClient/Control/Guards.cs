@@ -87,6 +87,7 @@ public sealed class Guards(GuardSettings settings, FrameRecorder recorder, Conne
                 pmd2 = connections.Pmd2.IsRunning
                     ? new { wsSession = connections.Pmd2.WsSession, checks = connections.Pmd2.Checks.Snapshot(), rates = connections.Pmd2.Rates.Snapshot() }
                     : null,
+                silence = connections.SilenceCounters(),
                 lastSeq = recorder.LastSeq,
             });
         }
