@@ -234,6 +234,7 @@ public sealed class ControlServer(
         sessionDirectory = recorder.SessionDirectory,
         lastSeq = recorder.LastSeq,
         oldestSeqInMemory = recorder.OldestSeqInMemory,
+        logins = connections.Logins?.Snapshot(),
         recording = new { redact = recorder.Redactor.Enabled, includeRaw = recorder.IncludeRaw, files = recorder.DiskConnections },
         pmd = new
         {

@@ -9,8 +9,9 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Pmd;
 /// Client for the binary Public Market Data (PMD) v2 API.
 /// Subscriptions: local view, delivery areas, contracts, ticker, public statistics, H2H and ATC capacity.
 /// </summary>
-public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, FrameRecorder recorder, string conn = "PMD")
-    : WebSocketConnection(conn, ssoClient, recorder)
+public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, FrameRecorder recorder, string conn = "PMD",
+    LoginCounter? logins = null)
+    : WebSocketConnection(conn, ssoClient, recorder, settings.Reconnect, settings.Pmd.Reconnect, logins)
 {
     /// <summary>Live frame rates per type and delivery area (R-06).</summary>
     public RateMeter Rates { get; } = new();
@@ -75,6 +76,7 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
             case ServerFrame.PayloadOneofCase.Error:
                 // Log error; if the server subsequently closes the socket, the receive loop will exit.
                 LogError("ERROR", serverFrame.Error.Message);
+                NoteServerText(serverFrame.Error.Message);
                 break;
 
             case ServerFrame.PayloadOneofCase.LocalView:

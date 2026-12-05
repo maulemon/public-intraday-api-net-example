@@ -46,11 +46,12 @@ Console.WriteLine("Press Ctrl+C or type 'quit' to exit.");
 Console.WriteLine();
 
 var ssoClient = new SsoClient(settings);
-var pmd = new PmdClient(settings, ssoClient, recorder);
-var trading = new TradingClient(settings, ssoClient, recorder);
-var pmd2 = new PmdClient(settings, ssoClient, recorder, conn: "PMD2") { PrintFrames = false };
-var stomp = new StompPmdClient(settings, new SsoClient(settings, settings.Stomp.SsoUrl), recorder);
-var connections = new Connections(pmd, trading, pmd2, stomp, cts.Token);
+var logins = new LoginCounter(recorder, settings.Reconnect.LoginWarn20s ?? 8, settings.Reconnect.LoginWarn20m ?? 18);
+var pmd = new PmdClient(settings, ssoClient, recorder, logins: logins);
+var trading = new TradingClient(settings, ssoClient, recorder, logins);
+var pmd2 = new PmdClient(settings, ssoClient, recorder, conn: "PMD2", logins: logins) { PrintFrames = false };
+var stomp = new StompPmdClient(settings, new SsoClient(settings, settings.Stomp.SsoUrl), recorder, logins);
+var connections = new Connections(pmd, trading, pmd2, stomp, cts.Token, logins);
 var processor = new CommandProcessor(connections, recorder);
 var commands = new CommandLoop(processor, keepAliveWithoutInput: settings.Control.Enabled);
 

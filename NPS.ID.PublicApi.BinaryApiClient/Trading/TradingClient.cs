@@ -11,8 +11,8 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Trading;
 /// Requests: order entry, modify, deactivate. Every client frame carries a <c>request_id</c> that the
 /// server echoes on the resulting TradingAck / first snapshot / error frames.
 /// </summary>
-public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClient, FrameRecorder recorder)
-    : WebSocketConnection("TRD", ssoClient, recorder)
+public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClient, FrameRecorder recorder, LoginCounter? logins = null)
+    : WebSocketConnection("TRD", ssoClient, recorder, settings.Reconnect, settings.Trading.Reconnect, logins)
 {
     private static readonly TimeSpan AutoHibeHeartbeatInterval = TimeSpan.FromSeconds(1);
 
@@ -87,6 +87,7 @@ public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClien
                 // Non-fatal errors keep the connection open; on fatal ones the server closes the socket
                 // and the receive loop exits, triggering the reconnect loop.
                 TradingPrinters.PrintError(requestId, serverFrame.Error);
+                if (serverFrame.Error.HasMessage) NoteServerText(serverFrame.Error.Message);
                 break;
 
             case ServerFrame.PayloadOneofCase.TradingAck:

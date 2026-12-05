@@ -16,13 +16,22 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Connection;
 /// Every frame and every lifecycle step (SSO, handshake, close, error, back-off) is recorded.
 /// Test hooks: read throttling (slow/pause), token error paths (refresh bad/skip) and raw frame injection.
 /// </summary>
-public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient, FrameRecorder recorder)
+public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient, FrameRecorder recorder,
+    ReconnectSettings? globalReconnect = null, ReconnectSettings? connectionReconnect = null, LoginCounter? logins = null)
 {
-    private static readonly TimeSpan MaxBackoff = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan TokenRefreshBuffer = TimeSpan.FromMinutes(5);
 
-    /// <summary>A connection open at least this long resets the back-off after a server close.</summary>
-    private static readonly TimeSpan StableConnection = TimeSpan.FromSeconds(60);
+    // Reconnect back-off (R-32). A failed attempt = a failed handshake, or a connection that ended (any reason)
+    // before ResetAfterMs. Counted per connection.
+    private readonly BackoffOptions _backoff = BackoffOptions.Resolve(globalReconnect, connectionReconnect);
+    private int _failures;
+    private long _lastDelayMs;
+    private volatile bool _givenUp;
+    private volatile string? _endReason;
+    private volatile string? _lastServerText;
+    private int? _lastCloseStatus;
+    private string? _lastCloseDescription;
+    private TimeSpan _lastConnectedFor;
 
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private ClientWebSocket? _ws;
@@ -83,6 +92,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
                 held = _held,
                 receiveBufferBytes = ReceiveBufferBytes,
                 deflate = Deflate,
+                backoff = BackoffStatus(),
             };
         }
     }
@@ -127,6 +137,12 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// The connection is torn down as soon as any returned task completes.
     /// </summary>
     protected virtual IEnumerable<Task> StartConnectionLoops(CancellationToken ct) => [];
+
+    /// <summary>True when an HTTP 101 upgrade counts as a login (PMD, PMD2, TRD); STOMP counts its CONNECT frame instead (R-32).</summary>
+    protected virtual bool CountsLoginOnUpgrade => true;
+
+    /// <summary>The login counter shared by all connections (R-32); null when not wired.</summary>
+    protected LoginCounter? Logins => logins;
 
     /// <summary>Called when a new WebSocket session is open, before any frame of it is processed.</summary>
     protected virtual void OnSessionStarted(string wsSession) { }
@@ -183,7 +199,9 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// </summary>
     public async Task RunAsync(CancellationToken ct)
     {
-        var backoff = TimeSpan.FromSeconds(1);
+        _failures = 0;
+        _givenUp = false;
+        DateTime? firstFailureAt = null;
 
         while (!ct.IsCancellationRequested)
         {
@@ -193,23 +211,28 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
                 recorder.RecordControl(LogPrefix, "connection.held", _wsSession, new { });
                 try { await _resumed.Task.WaitAsync(ct); } catch (OperationCanceledException) { break; }
                 recorder.RecordControl(LogPrefix, "connection.resumed", _wsSession, new { });
+                firstFailureAt = null;
             }
+
+            _endReason = null;
+            _lastServerText = null;
+            _lastCloseStatus = null;
+            _lastCloseDescription = null;
+            _lastConnectedFor = TimeSpan.Zero;
+            string? lastError = null;
 
             try
             {
                 var token = await AcquireTokenAsync("connect", ct);
-                var connectedFor = await ConnectAndRunAsync(token, ct);
+                await ConnectAndRunAsync(token, ct);
 
-                // Client-initiated close ('conn close' / 'hold'): reconnect immediately.
+                // Client-initiated close ('conn close' / 'hold'): reconnect immediately; not a failed attempt.
                 if (_closeSentByClient)
                 {
-                    backoff = TimeSpan.FromSeconds(1);
+                    _failures = 0;
+                    firstFailureAt = null;
                     continue;
                 }
-
-                // Server-initiated close: back off too, or a server that rejects every login
-                // ("can login only once", invalid token) is hammered (A5: 57 logins in 17 s → login throttling).
-                if (connectedFor >= StableConnection) backoff = TimeSpan.FromSeconds(1);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -217,33 +240,132 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             }
             catch (Exception ex)
             {
+                lastError = ex.Message;
+                _lastServerText ??= ex.Message + " " + ex.InnerException?.Message;
                 LogError("ERROR", ex.Message);
                 recorder.RecordControl(LogPrefix, "ws.error", _wsSession, DescribeException(ex));
             }
 
-            if (!await WaitBeforeReconnectAsync(backoff, ct)) break;
-            backoff = backoff * 2 < MaxBackoff ? backoff * 2 : MaxBackoff;
+            // A server-initiated end: back off too, or a server that rejects every login
+            // ("can login only once", invalid token) is hammered (A5: 57 logins in 17 s → login throttling).
+            var options = _backoff;
+            if (_lastConnectedFor.TotalMilliseconds >= options.ResetAfterMs)
+            {
+                _failures = 0;
+                firstFailureAt = null;
+            }
+            _failures++;
+            firstFailureAt ??= DateTime.UtcNow;
+            var reason = _endReason ?? "error";
+
+            if (options.MaxAttempts > 0 && _failures >= options.MaxAttempts)
+            {
+                GiveUp(reason, lastError, firstFailureAt.Value);
+                continue; // the loop top waits for 'resume'
+            }
+
+            var (delayMs, capped, textRule) = ComputeDelay(_failures);
+            if (!await WaitBeforeReconnectAsync(delayMs, reason, capped, textRule, ct)) break;
         }
 
         Log("INFO", "Connection stopped.");
         recorder.RecordControl(LogPrefix, "connection.stopped", _wsSession, new { attempts = _attempt });
     }
 
-    /// <summary>Records and waits the back-off; false when cancelled.</summary>
-    private async Task<bool> WaitBeforeReconnectAsync(TimeSpan backoff, CancellationToken ct)
+    /// <summary>Delay before the next attempt: doubling with cap, jitter, then the minimum for known server texts.</summary>
+    private (long DelayMs, bool Capped, string? TextRule) ComputeDelay(int attempt)
     {
-        Log("RECONNECT", $"Waiting {backoff.TotalSeconds:0}s before reconnecting...");
-        recorder.RecordControl(LogPrefix, "reconnect.wait", _wsSession,
-            new { delayMs = (long)backoff.TotalMilliseconds, nextAttempt = _attempt + 1 });
+        var o = _backoff;
+        var delay = (double)o.BaseDelayMs(attempt, out var capped);
+        if (o.JitterPercent > 0)
+            delay *= 1 + (Random.Shared.NextDouble() * 2 - 1) * o.JitterPercent / 100.0;
+
+        string? rule = null;
+        var text = _lastServerText;
+        if (text is not null)
+        {
+            if (text.Contains(BackoffOptions.ThrottledText, StringComparison.OrdinalIgnoreCase) && o.ThrottledDelayMs > 0)
+            {
+                delay = Math.Max(delay, o.ThrottledDelayMs);
+                rule = "throttled";
+            }
+            else if (text.Contains(BackoffOptions.LoginOnceText, StringComparison.OrdinalIgnoreCase) && o.LoginOnceDelayMs > 0)
+            {
+                delay = Math.Max(delay, o.LoginOnceDelayMs);
+                rule = "login-once";
+            }
+        }
+        return ((long)delay, capped, rule);
+    }
+
+    /// <summary>MaxAttempts reached: stop reconnecting and enter the 'hold' state; 'resume' restarts.</summary>
+    private void GiveUp(string reason, string? lastError, DateTime firstFailureAt)
+    {
+        Log("GIVE-UP", $"{_failures} failed attempts ({reason}) — holding; use 'conn {LogPrefix.ToLowerInvariant()} resume' to retry.");
+        recorder.RecordControl(LogPrefix, "connection.given-up", _wsSession, new
+        {
+            attempts = _failures,
+            maxAttempts = _backoff.MaxAttempts,
+            lastReason = reason,
+            lastCloseStatus = _lastCloseStatus,
+            lastCloseDescription = _lastCloseDescription,
+            lastError,
+            sinceFirstFailureMs = (long)(DateTime.UtcNow - firstFailureAt).TotalMilliseconds,
+        });
+        _givenUp = true;
+        _resumed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _held = true;
+    }
+
+    /// <summary>Records the server text of this attempt (error frame, close description, handshake error) for the back-off text rules.</summary>
+    protected void NoteServerText(string? text)
+    {
+        if (!string.IsNullOrEmpty(text)) _lastServerText = text;
+    }
+
+    /// <summary>Records and waits the back-off; false when cancelled.</summary>
+    private async Task<bool> WaitBeforeReconnectAsync(long delayMs, string reason, bool capped, string? textRule, CancellationToken ct)
+    {
+        _lastDelayMs = delayMs;
+        Log("RECONNECT", $"Waiting {delayMs / 1000.0:0.#}s before reconnecting...");
+        recorder.RecordControl(LogPrefix, "reconnect.wait", _wsSession, new
+        {
+            delayMs,
+            nextAttempt = _attempt + 1,
+            attempt = _failures,
+            maxAttempts = _backoff.MaxAttempts,
+            reason,
+            capped,
+            textRule,
+        });
         try
         {
-            await Task.Delay(backoff, ct);
+            await Task.Delay(TimeSpan.FromMilliseconds(delayMs), ct);
             return true;
         }
         catch (OperationCanceledException)
         {
             return false;
         }
+    }
+
+    /// <summary>Back-off state for <c>status</c> (<c>hooks.backoff</c>) and <c>conn … backoff</c>.</summary>
+    private object BackoffStatus()
+    {
+        var o = _backoff;
+        return new
+        {
+            initialDelayMs = o.InitialDelayMs,
+            maxDelayMs = o.MaxDelayMs,
+            resetAfterMs = o.ResetAfterMs,
+            maxAttempts = o.MaxAttempts,
+            jitterPercent = o.JitterPercent,
+            throttledDelayMs = o.ThrottledDelayMs,
+            loginOnceDelayMs = o.LoginOnceDelayMs,
+            attempt = _failures,
+            nextDelayMs = o.BaseDelayMs(_failures + 1, out _),
+            givenUp = _givenUp,
+        };
     }
 
     /// <summary>True while a connection started with <see cref="Start"/> is running.</summary>
@@ -297,6 +419,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// pause &lt;s&gt; — stop reading for this many seconds, once.
     /// rcvbuf &lt;bytes&gt; — fixed TCP receive buffer from the next connection (0 = OS default).
     /// deflate on|off — offer permessage-deflate from the next connection.
+    /// backoff [max=&lt;ms&gt; attempts=&lt;n&gt; initial=&lt;ms&gt; reset=&lt;ms&gt; jitter=&lt;pct&gt; throttled=&lt;ms&gt; loginonce=&lt;ms&gt;] — show / change the reconnect back-off (R-32).
     /// </summary>
     public async Task<string> ControlAsync(string action, string[] args, CancellationToken ct)
     {
@@ -310,6 +433,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
 
             case "abort":
                 var ws = _ws ?? throw new InvalidOperationException("Not connected.");
+                _endReason = "abort";
                 ws.Abort();
                 return "aborted (will reconnect after back-off)";
 
@@ -323,6 +447,8 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             case "resume":
                 if (!_held) return "not held";
                 _held = false;
+                _givenUp = false;
+                _failures = 0; // resume resets the attempt counter and the delay
                 _resumed.TrySetResult();
                 return "resuming";
 
@@ -379,8 +505,17 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
                 };
                 return $"permessage-deflate {(_deflate.Value ? "on" : "off")} from the next connection (conn … close to reconnect now)";
 
+            case "backoff":
+            {
+                if (args.Length > 0) _backoff.Apply(args);
+                var o = _backoff;
+                return $"backoff initial={o.InitialDelayMs} max={o.MaxDelayMs} reset={o.ResetAfterMs} attempts={o.MaxAttempts} jitter={o.JitterPercent} " +
+                       $"throttled={o.ThrottledDelayMs} loginonce={o.LoginOnceDelayMs} | attempt={_failures} nextDelayMs={o.BaseDelayMs(_failures + 1, out _)} givenUp={_givenUp}" +
+                       (args.Length > 0 ? " (applies from the next wait)" : "");
+            }
+
             default:
-                throw new ArgumentException($"Unknown action '{action}'. Use close|abort|hold|resume|refresh|slow|pause|rcvbuf|deflate.");
+                throw new ArgumentException($"Unknown action '{action}'. Use close|abort|hold|resume|refresh|slow|pause|rcvbuf|deflate|backoff.");
         }
     }
 
@@ -644,6 +779,8 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
                 responseHeaders = webSocket.HttpResponseHeaders,
                 error = DescribeException(ex),
             });
+            _endReason ??= "handshake-failed";
+            _lastServerText = ex.Message + " " + ex.InnerException?.Message;
             throw;
         }
 
@@ -658,6 +795,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             receiveBufferBytes = effectiveReceiveBuffer, // as reported by the OS (Linux doubles the request)
         });
         webSocket.HttpResponseHeaders = null; // release, as recommended by the API
+        if (CountsLoginOnUpgrade) logins?.Record(LogPrefix);
         OnSessionStarted(sessionId);
 
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -665,6 +803,10 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         var refreshTask = TokenRefreshLoopAsync(linkedCts.Token);
         var tasks = new List<Task> { receiveTask, refreshTask };
         tasks.AddRange(StartConnectionLoops(linkedCts.Token));
+
+        // A connection that stays open ResetAfterMs resets the attempt counter (R-32) while it is still open.
+        _ = Task.Delay(_backoff.ResetAfterMs, linkedCts.Token).ContinueWith(
+            t => { if (t.IsCompletedSuccessfully) Volatile.Write(ref _failures, 0); }, TaskScheduler.Default);
 
         try
         {
@@ -688,6 +830,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         finally
         {
             _ws = null;
+            _lastConnectedFor = sw.Elapsed;
         }
 
         return sw.Elapsed;
@@ -789,6 +932,10 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
                     Log("CLOSE", $"{result.CloseStatus} — {result.CloseStatusDescription}");
+                    _lastCloseStatus = (int?)result.CloseStatus;
+                    _lastCloseDescription = result.CloseStatusDescription;
+                    NoteServerText(result.CloseStatusDescription);
+                    if (!_closeSentByClient) _endReason ??= "server-close";
                     recorder.RecordControl(LogPrefix, "ws.close", _wsSession, new
                     {
                         initiator = _closeSentByClient ? "client" : "server",

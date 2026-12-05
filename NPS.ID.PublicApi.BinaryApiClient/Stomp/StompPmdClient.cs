@@ -18,8 +18,8 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Stomp;
 /// <c>subscribe</c>, <c>unsubscribe</c>, <c>send</c>. The <c>frame</c> is <c>{command, headers, body}</c>; JSON bodies
 /// are parsed.</para>
 /// </summary>
-public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClient, FrameRecorder recorder)
-    : WebSocketConnection("STOMP", ssoClient, recorder)
+public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClient, FrameRecorder recorder, LoginCounter? logins = null)
+    : WebSocketConnection("STOMP", ssoClient, recorder, settings.Reconnect, settings.Stomp.Reconnect, logins)
 {
     private const string AuthHeader = "X-AUTH-TOKEN";
     private const string Redacted = "<redacted>";
@@ -46,6 +46,9 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
         var serverId = Random.Shared.Next(0, 999).ToString("000");
         return new Uri($"{settings.Stomp.Host.TrimEnd('/')}/{serverId}/{sessionId}/websocket");
     }
+
+    /// <summary>STOMP counts a login when the CONNECT frame is sent, not at the WebSocket upgrade (R-32).</summary>
+    protected override bool CountsLoginOnUpgrade => false;
 
     protected override MessageParser FrameParser => Google.Protobuf.WellKnownTypes.Empty.Parser; // unused
 
@@ -107,6 +110,7 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
         {
             case 'o':
                 Recorder.RecordControl(LogPrefix, "sockjs.open", WsSession, new { });
+                Logins?.Record(LogPrefix);
                 await SendStompAsync("CONNECT",
                     [("accept-version", "1.2,1.1,1.0"), (AuthHeader, CurrentToken ?? ""), ("heart-beat", $"{settings.Stomp.HeartbeatOutgoingMs},0")],
                     null, null, ct);
@@ -173,6 +177,7 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
                 break;
             case "ERROR":
                 LogError("ERROR", headers.GetValueOrDefault("message") ?? body);
+                NoteServerText(headers.GetValueOrDefault("message") ?? body);
                 break;
         }
     }

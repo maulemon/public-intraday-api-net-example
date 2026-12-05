@@ -1,4 +1,4 @@
-namespace NPS.ID.PublicApi.BinaryApiClient;
+﻿namespace NPS.ID.PublicApi.BinaryApiClient;
 
 public class BinaryApiSettings
 {
@@ -34,6 +34,43 @@ public class BinaryApiSettings
 
     /// <summary>Optional market-data-only STOMP (legacy PMD) connection, recorded side by side with BPMD.</summary>
     public StompSettings Stomp { get; set; } = new();
+
+    /// <summary>Global reconnect back-off settings (R-32); <c>Pmd</c>, <c>Trading</c> and <c>Stomp</c> can override key by key.</summary>
+    public ReconnectSettings Reconnect { get; set; } = new();
+}
+
+/// <summary>
+/// Reconnect back-off (R-32). Every key is optional; an unset key falls back to the global section
+/// (<c>BinaryApi:Reconnect</c>) and then to the value the client always used (1 s doubling to 30 s, never give up).
+/// </summary>
+public class ReconnectSettings
+{
+    /// <summary>First back-off delay (default 1000).</summary>
+    public int? InitialDelayMs { get; set; }
+
+    /// <summary>Cap for the doubling (default 30000).</summary>
+    public int? MaxDelayMs { get; set; }
+
+    /// <summary>A connection that stayed open at least this long resets the delay and the attempt counter (default 60000).</summary>
+    public int? ResetAfterMs { get; set; }
+
+    /// <summary>Give up after this many consecutive failed attempts; 0 = never (default).</summary>
+    public int? MaxAttempts { get; set; }
+
+    /// <summary>± random percentage applied to each delay, 0-50 (default 0).</summary>
+    public int? JitterPercent { get; set; }
+
+    /// <summary>Minimum next delay after a "Login Throttling limit reached" text; 0 = off (default).</summary>
+    public int? ThrottledDelayMs { get; set; }
+
+    /// <summary>Minimum next delay after a "can login only once" text; 0 = off (default).</summary>
+    public int? LoginOnceDelayMs { get; set; }
+
+    /// <summary>Login counter warning threshold, last 20 s (global only; default 8). Record-only.</summary>
+    public int? LoginWarn20s { get; set; }
+
+    /// <summary>Login counter warning threshold, last 20 min (global only; default 18). Record-only.</summary>
+    public int? LoginWarn20m { get; set; }
 }
 
 public class RecordingSettings
@@ -105,6 +142,9 @@ public class StompSettings
 
     /// <summary>Optional separate token endpoint for STOMP; empty = the BinaryApi SsoUrl.</summary>
     public string SsoUrl { get; set; } = "";
+
+    /// <summary>Reconnect back-off override for STOMP (R-32).</summary>
+    public ReconnectSettings Reconnect { get; set; } = new();
 }
 
 public class ControlSettings
@@ -125,6 +165,9 @@ public class PmdSettings
 {
     /// <summary>Open the second PMD connection (PMD2, same user) at startup. Otherwise use <c>conn pmd2 open</c>.</summary>
     public bool SecondConnection { get; set; }
+
+    /// <summary>Reconnect back-off override for PMD and PMD2 (R-32).</summary>
+    public ReconnectSettings Reconnect { get; set; } = new();
 
     /// <summary>WebSocket URL template with a {0} placeholder for the session id, e.g. wss://host/api/v2/{0}</summary>
     public string Host { get; set; } = "";
@@ -160,4 +203,7 @@ public class TradingSettings
     /// previous session instead of rejecting the new connection.
     /// </summary>
     public bool AbortExisting { get; set; }
+
+    /// <summary>Reconnect back-off override for TRD (R-32).</summary>
+    public ReconnectSettings Reconnect { get; set; } = new();
 }
