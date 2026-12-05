@@ -41,6 +41,9 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     private string? _previousOpenedSession;
     private volatile bool _resumedPending;
 
+    // Refresh burst (R-34): at most one at a time per connection.
+    private int _burstRunning;
+
     // Silence check (R-33): the receive time of the last inbound message of any kind, per session.
     private readonly SilenceSettings _silenceDefaults = silenceSettings ?? new SilenceSettings();
     private bool? _silenceEnabled;
@@ -448,6 +451,8 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// hold    — graceful close and stay disconnected until 'resume'.
     /// resume  — allow reconnecting after 'hold'.
     /// refresh [bad|skip] — send a fresh token now; 'bad' sends an invalid token; 'skip' skips the next automatic refresh.
+    /// refresh same — send a token-refresh frame with the current token, without an SSO request (R-34).
+    /// refresh burst &lt;n&gt; &lt;intervalMs&gt; [same] — n refreshes in the background, intervalMs apart (R-34).
     /// slow &lt;ms&gt; — wait this long before reading each frame (0 = off), so the server's send queue fills.
     /// pause &lt;s&gt; — stop reading for this many seconds, once.
     /// rcvbuf &lt;bytes&gt; — fixed TCP receive buffer from the next connection (0 = OS default).
@@ -507,8 +512,12 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
                     case "skip":
                         _skipNextRefresh = true;
                         return "the next automatic refresh will be skipped (token.refresh-skipped, then token.expired at validTo)";
+                    case "same":
+                        return await RefreshSameAsync(ct) ? "token refresh sent with the current token (no SSO request)" : "not connected";
+                    case "burst":
+                        return StartRefreshBurst(args[1..]);
                     default:
-                        throw new ArgumentException("Usage: conn <pmd|trd|pmd2|stomp> refresh [bad|skip]");
+                        throw new ArgumentException("Usage: conn <pmd|trd|pmd2|stomp> refresh [bad|skip|same|burst <n> <intervalMs> [same]]");
                 }
 
             case "slow":
@@ -557,6 +566,89 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
 
             default:
                 throw new ArgumentException($"Unknown action '{action}'. Use close|abort|hold|resume|refresh|slow|pause|rcvbuf|deflate|backoff|resub|silence.");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Refresh with the same token and refresh burst (R-34)
+    // -------------------------------------------------------------------------
+
+    /// <summary>Sends a token-refresh frame with the current token. No SSO request. False when not connected.</summary>
+    private async Task<bool> RefreshSameAsync(CancellationToken ct)
+    {
+        var token = _currentToken;
+        if (token is null || !IsConnected) return false;
+        var validTo = new JwtSecurityTokenHandler().ReadJwtToken(token).ValidTo;
+        if (!await SendTokenRefreshAsync(token, ct)) return false;
+        recorder.RecordControl(LogPrefix, "token.same-refresh", _wsSession, new { conn = LogPrefix, wsSession = _wsSession, validTo });
+        return true;
+    }
+
+    private string StartRefreshBurst(string[] args)
+    {
+        const string usage = "Usage: conn <pmd|trd|pmd2|stomp> refresh burst <n 1-50> <intervalMs 0-60000> [same]";
+        if (args.Length is < 2 or > 3 || !int.TryParse(args[0], out var n) || !int.TryParse(args[1], out var intervalMs)
+            || n is < 1 or > 50 || intervalMs is < 0 or > 60000
+            || (args.Length == 3 && !args[2].Equals("same", StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException(usage);
+        var same = args.Length == 3;
+
+        if (!IsConnected) throw new InvalidOperationException("Not connected.");
+        if (Interlocked.CompareExchange(ref _burstRunning, 1, 0) != 0)
+            throw new InvalidOperationException("A refresh burst is already running on this connection; wait for token.burst-end.");
+
+        _ = Task.Run(() => RunRefreshBurstAsync(n, intervalMs, same), CancellationToken.None);
+        return $"burst started: {n} refresh(es), {intervalMs} ms apart, {(same ? "same token" : "new token each")} (token.burst-end when done)";
+    }
+
+    private async Task RunRefreshBurstAsync(int n, int intervalMs, bool same)
+    {
+        var sw = Stopwatch.StartNew();
+        var errors = new List<string>();
+        int sent = 0, ssoRequests = 0;
+        var session = _wsSession; // the burst belongs to this socket; a reconnect ends it
+        recorder.RecordControl(LogPrefix, "token.burst-start", _wsSession,
+            new { conn = LogPrefix, n, intervalMs, mode = same ? "same" : "new-token" });
+
+        try
+        {
+            for (var i = 0; i < n; i++)
+            {
+                if (i > 0 && intervalMs > 0) await Task.Delay(intervalMs);
+                if (!IsConnected || _wsSession != session)
+                {
+                    errors.Add("socket closed");
+                    break;
+                }
+
+                try
+                {
+                    if (same)
+                    {
+                        if (!await RefreshSameAsync(CancellationToken.None)) { errors.Add("socket closed"); break; }
+                    }
+                    else
+                    {
+                        ssoRequests++;
+                        var token = await AcquireTokenAsync("manual-refresh", CancellationToken.None);
+                        if (!await SendTokenRefreshAsync(token, CancellationToken.None)) { errors.Add("socket closed"); break; }
+                        SetCurrentToken(token);
+                    }
+                    sent++;
+                }
+                catch (Exception ex)
+                {
+                    errors.Add(ex.Message);
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            recorder.RecordControl(LogPrefix, "token.burst-end", _wsSession,
+                new { conn = LogPrefix, sent, ssoRequests, durationMs = sw.ElapsedMilliseconds, errors });
+            Log("TOKEN", $"Refresh burst finished: sent {sent}/{n}, {ssoRequests} SSO request(s), {sw.ElapsedMilliseconds} ms{(errors.Count > 0 ? ", errors: " + string.Join("; ", errors) : "")}");
+            Volatile.Write(ref _burstRunning, 0);
         }
     }
 

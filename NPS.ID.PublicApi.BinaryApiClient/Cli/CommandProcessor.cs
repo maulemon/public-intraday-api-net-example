@@ -211,7 +211,7 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
 
     private async Task ConnAsync(string[] args, CancellationToken ct)
     {
-        const string usage = $"Usage: conn <{Connections.Names}> <close|abort|hold|resume|refresh [bad|skip]|slow <ms>|pause <s>|rcvbuf <bytes>|deflate on|off|backoff [k=v …]|resub on|off|now|show> " +
+        const string usage = $"Usage: conn <{Connections.Names}> <close|abort|hold|resume|refresh [bad|skip|same|burst <n> <ms> [same]]|slow <ms>|pause <s>|rcvbuf <bytes>|deflate on|off|backoff [k=v …]|resub on|off|now|show> " +
                              "(pmd2 and stomp also: open|stop)";
         if (args.Length < 2) throw new CommandException(usage);
         var target = connections.Find(args[0]) ?? throw new CommandException(usage);
@@ -378,6 +378,9 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
               conn <c> refresh       Fetch a new token and send a token refresh now
               conn <c> refresh bad   Send an invalid token in a token refresh
               conn <c> refresh skip  Skip the next automatic refresh (token.expired is recorded at validTo)
+              conn <c> refresh same  Send a token refresh with the current token (no SSO request)
+              conn <c> refresh burst <n> <intervalMs> [same]
+                                     n refreshes (1-50) in the background, intervalMs apart (0-60000); 'same' = current token
               conn <c> slow <ms>     Read at most one frame per <ms> (0 = off): slow-consumer test
               conn <c> pause <s>     Stop reading for <s> seconds once
               conn <c> rcvbuf <bytes>  Fixed TCP receive buffer from the next connection (0 = OS default)
