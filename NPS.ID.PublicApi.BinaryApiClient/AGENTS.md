@@ -76,7 +76,7 @@ bapi.sh <command> [key=value …]           everything else
 
 | Command | Parameters | Returns |
 |---|---|---|
-| `status` | none | connections (incl. `pmd2`, `stomp`), `wsSession`s, cache sizes, frames/s, test-hook state, `lastSeq`, directories |
+| `status` | none | connections (incl. `pmd2`, `stomp`), `wsSession`s, cache sizes, frames/s, test-hook state (`hooks`: back-off, silence, auto-resubscribe and the desired subscriptions), the login counter (`logins`), `lastSeq`, directories |
 | `exec` | the command line | `{ok, line, error, cursor, sent[], output[], quit}`; status 400 when `ok` is false |
 | `events` | `after` `conn` `type` `dir` `requestId` `limit` `wait` `source` | `{cursor, oldestSeqInMemory, source, count, events[]}` |
 | `localview` | `area` (filter), `conn=pmd2` | per-area frame counts, cross-area duplication (`sameAs`), rates, plus a per-book summary |
@@ -169,13 +169,21 @@ The first `contract` event after cursor 26 was seq 28: **one snapshot frame of 1
 | Command | Effect |
 |---|---|
 | `conn <c> close` | Graceful close (code 1000). Auto-reconnects **immediately** with a **new `wsSession`** |
-| `conn <c> abort` | Kills the socket without a close handshake (simulated network failure). Reconnects after back-off (1 s, doubling to 30 s) |
-| *(server close)* | Any close the **server** starts (invalid token, 1009, "can login only once", …) also reconnects after the back-off. The back-off resets to 1 s once a connection has stayed open 60 s |
+| `conn <c> abort` | Kills the socket without a close handshake (simulated network failure). Reconnects after the back-off (default 1 s, doubling to 30 s; configurable, see `conn <c> backoff` and `Reconnect` in §12) |
+| *(server close)* | Any close the **server** starts (invalid token, 1009, "can login only once", …) also reconnects after the back-off. By default the back-off resets to 1 s once a connection has stayed open 60 s (`ResetAfterMs`). It can be capped differently, given an attempt limit (`connection.given-up`) and longer delays after "Login Throttling limit reached" / "can login only once" (R-32) |
 | `conn <c> hold` | Closes and **stays disconnected**… |
 | `conn <c> resume` | …until resumed |
+| `conn <c> backoff [max=<ms> attempts=<n> initial=<ms> reset=<ms> jitter=<pct> throttled=<ms> loginonce=<ms>]` | No arguments: prints the effective back-off values, the current attempt count, the next delay and `givenUp`. With `key=value` pairs (any subset): changes them for that connection **from the next wait on**; recorded as `client.action`. `attempts=0` = never give up. `conn <c> resume` restarts a connection that gave up and resets the counter |
+| `conn <c> resub on\|off` | Switches automatic resubscribe for this connection (pmd, pmd2, stomp; default from `AutoResubscribe`), effective at the next `connected` of a reconnect (R-31) |
+| `conn <c> resub now` | Sends the desired subscription set now (`trigger: "manual"`), whether the switch is on or off. **On a live session the server answers "already exists" for subscriptions that are still active; that is expected** |
+| `conn <c> resub show` | Prints the switch and the desired set (what `resub now` or an automatic resubscribe would send) |
+| `conn <c> silence on\|off` | Record-only switch of the silence check (R-33) |
+| `conn <c> silence reconnect on\|off` | When on, a detected silence aborts the socket and reconnects through the back-off (`reason: "silence"`) |
 | `conn <c> refresh` | Fetches a new token and sends a token-refresh frame now |
 | `conn <c> refresh bad` | Sends a token-refresh frame with an **invalid token** (`token.bad-refresh`) |
 | `conn <c> refresh skip` | Skips the next automatic refresh. `token.refresh-skipped` is recorded, then `token.expired` at `validTo` if the socket is still open. No further automatic refresh on that socket until `conn <c> refresh` |
+| `conn <c> refresh same` | Sends a token-refresh frame with the **current** token. No SSO request. Records `token.same-refresh` (R-34) |
+| `conn <c> refresh burst <n> <intervalMs> [same]` | `n` refreshes (1–50), `intervalMs` apart (0–60000), run **inside the client**; the command returns at once ("burst started"). Without `same` each step is a normal `refresh` (new SSO token + frame); with `same` each step is `refresh same`. One burst per connection at a time; it ends early when the socket closes. Events `token.burst-start` / `token.burst-end` (R-34) |
 | `conn <c> slow <ms>` | Reads at most one frame every `<ms>` (0 = off), so the server's send queue fills (slow consumer) |
 | `conn <c> pause <s>` | Stops reading for `<s>` seconds once (`receive.paused` / `receive.resumed`) |
 | `conn <c> rcvbuf <bytes>` | Fixed TCP receive buffer (`SO_RCVBUF`) **from the next connection** (0 = OS default with auto-tuning). Follow with `conn <c> close` to apply now. Without it, the OS buffer absorbs megabytes and `slow` never fills the server's queue (A7). `status` `hooks.receiveBufferBytes` / `hooks.deflate` show the values for the *next* connection; the size the OS applied is on `ws.open` |
@@ -218,7 +226,8 @@ Out frames are recorded **after** the send completes. For a frame of 64 KiB or m
 |---|---|
 | `"ok":true` but `"sent":[]` | Nothing was sent. `output` says why, usually "Not connected — frame dropped". Check `status`, wait, retry |
 | `ok:false`, `error:"Unknown command…"` | Typo. Run `bapi.sh help` |
-| **After any reconnect, nothing arrives** | The client does **not** resubscribe automatically, by design (PMD, PMD2 and STOMP). Re-issue the subscriptions. Whether the server kept them is itself a finding |
+| **After any reconnect, nothing arrives** | The client does **not** resubscribe automatically, by design (PMD, PMD2 and STOMP), **unless `AutoResubscribe` is on (R-31)** for that connection (`status` `hooks.autoResubscribe`). Then look for `resubscribe.auto` (what was sent) or `resubscribe.skipped` (what was not). Otherwise re-issue the subscriptions. Whether the server kept them is itself a finding |
+| A connection stays disconnected and `status` shows `hooks.backoff.givenUp: true` | `MaxAttempts` was reached (`connection.given-up`). It is held like `conn <c> hold`; `conn <c> resume` retries and resets the counter |
 | `conn pmd2 open` → "API User … can login only once. Disconnecting" | MT allows **one PMD session per user** (A5, 2026-12-04). The rejected connection keeps retrying with back-off; run `conn pmd2 stop`. Repeated logins trigger "Login Throttling limit reached" |
 | `wsSession` changed between two `status` calls | A reconnect happened. Look for `ws.ended`, `ws.close` and `ws.error` events to see why |
 | `bapi.sh` exits 2 (TIMEOUT) | The client is not running or watches another folder. Tell the user; do not try to start it |
@@ -264,7 +273,7 @@ Every event (in `events` replies and in the `.ndjson` files) has these fields:
 - **PMD / PMD2 in:** `connected` `error` `heartbeat` `local_view` `delivery_area` `contract` `ticker` `h2h_capacity` `public_statistic` `atc_capacity`
 - **TRD in:** `connected` `error` `trading_ack` `heartbeat` `order_execution_report` `private_trade` `statistic` `throttling_limit` `configuration`
 - **STOMP in:** `connected` `error` `heartbeat` (SockJS `h`) `receipt`, and per topic `localview` `contracts` `deliveryAreas` …
-- **Out:** `subscribe` `unsubscribe` `heartbeat` `token_refresh` `trading_request` (TRD); STOMP `connect` `subscribe` `unsubscribe` `send`
+- **Out:** `subscribe` `unsubscribe` `heartbeat` `token_refresh` `trading_request` (TRD); STOMP `connect` `subscribe` `unsubscribe` `send`. Frames the client sent by itself for an automatic resubscribe carry `"auto": true` (like `"injected": true` for `send`)
 
 **ctl types**
 
@@ -280,7 +289,14 @@ Every event (in `events` replies and in the `.ndjson` files) has these fields:
 | `send.start` | `bytes`, `messageType`. Recorded before sending a frame of 64 KiB or more; the `out` frame follows when the send completes |
 | `ws.close-sent` / `ws.close` | `initiator` (client or server), `status`, `statusName`, `description` |
 | `ws.ended` | `endedBy`, `state`, `closeStatus`, `connectedForMs` |
-| `ws.error` / `reconnect.wait` / `connection.stopped` | the exception, the back-off `delayMs`, the final attempt count |
+| `ws.error` / `reconnect.wait` / `connection.stopped` | the exception; the back-off: `delayMs`, `nextAttempt`, and (R-32) `attempt` (consecutive failed attempts), `maxAttempts`, `reason` (`handshake-failed` \| `server-close` \| `abort` \| `error` \| `silence`), `capped` (delay hit `MaxDelayMs`), `textRule` (`throttled` \| `login-once` \| null: a configured minimum delay applied because of the server text); the final attempt count |
+| `connection.given-up` | `attempts`, `maxAttempts`, `lastReason`, `lastCloseStatus`, `lastCloseDescription`, `lastError`, `sinceFirstFailureMs`. The connection is then held (`connection.held`) until `conn <c> resume` (R-32) |
+| `logins.warning` | `last20s`, `last20m`, `byConn`. Recorded once each time the login counter crosses `LoginWarn20s` / `LoginWarn20m` (conn `ALL`). A login = an HTTP 101 upgrade on PMD, PMD2 or TRD, or one STOMP `CONNECT` sent. Record-only: logins are never blocked. The counts are in `status` `logins` (R-32) |
+| `resubscribe.auto` | Just before the automatic (or manual) resubscribe frames are sent: `conn`, `wsSession`, `previousWsSession`, `items` (e.g. `["contracts","deliveryAreas","localView:[8,3,9]"]`), `trigger` (`reconnect` \| `resume` \| `manual`); STOMP adds `idMap` (old → new `sub-N`) (R-31) |
+| `resubscribe.skipped` | A reconnect happened, `AutoResubscribe` is off and the desired set is not empty: `conn`, `wsSession`, `items` = what was **not** sent (R-31) |
+| `check.silence` / `check.silence-ended` / `reconnect.silence` | Silence check (R-33). `check.silence`: `conn`, `wsSession`, `silentForMs`, `thresholdMs`, `lastFrameSeq`, `lastFrameType`. `check.silence-ended`: `silentForMs` (total), `firstFrameSeq`. `reconnect.silence`: `silentForMs` (only when silence reconnect is on) |
+| `token.same-refresh` | `conn refresh same` (or a `same` burst step): `conn`, `wsSession`, `validTo` of the current token (R-34) |
+| `token.burst-start` / `token.burst-end` | `conn refresh burst`: `n`, `intervalMs`, `mode` (`new-token` \| `same`); end: `sent`, `ssoRequests`, `durationMs`, `errors` (e.g. SSO failures, "socket closed") (R-34) |
 | `ws.text-frame` / `frame.parse-error` | non-spec payloads, stored verbatim |
 | `ws.injected` | bytes sent with `send` that do not parse as a `ClientFrame` |
 | `receive.paused` / `receive.resumed` | `conn … pause`: `until`, `pausedMs` |
@@ -314,6 +330,7 @@ The client rebuilds local view books and tracks contracts live. It flags anythin
 | `contract.updated-at-regressed` | `updatedAt` never goes backwards |
 | `contract.redundant-update` | A delta always changes something |
 
+- **Silence (R-33):** `check.silence` is not a `check.<area>` finding with a `kind`; it is its own ctl event. It tests the assumption that an open socket receives something (data, heartbeat, error, SockJS `h`) at least every `Multiplier` × the advertised heartbeat interval (STOMP: `StompSilenceMs`). The count of episodes per connection (`session`, `total`) is under `silence` in `bapi.sh checks` and in the hourly `checks.snapshot`. Operator-made gaps (`pause`, `slow`, hold, not connected) are not counted.
 - **Recording cap:** only the first 50 findings per kind per `wsSession` are recorded as events. `bapi.sh checks` shows the full counts.
 - **Observed, not checked:** order updates in place (`updates`) versus delete and re-add (`deletes` + `adds`), per book in `localview`; identical delta frames across areas (`sameAs`: the share of an area's delta frames that had an identical frame in another area within 5 s).
 
@@ -358,6 +375,8 @@ assert connected pmd
 
 Operators: `==` `!=` `<` `<=` `>` `>=`. The same files are meant to become simulator test cases.
 
+**Speed.** A step costs about 0 ms inside the client (measured against the offline fake: 10 × `exec print off` all took 0 ms); the whole script costs one `bapi.sh` round trip (about 4–6 s in that test). A separate `bapi.sh` call per step costs that round trip each time, so put bursts (for example NPQ26's more than 10 refreshes in 20 s) into a script, or use `conn <c> refresh burst`.
+
 ### Catalogue: contracts, local view, connection flows
 
 | ID | Do | Answer these questions |
@@ -384,6 +403,8 @@ Operators: `==` `!=` `<` `<=` `>` `>=`. The same files are meant to become simul
 | **A6** | `conn stomp open`, `stomp sub conflated/contracts streaming/localview/<area>`, plus `csub` / `lvsub <area>` | Side-by-side STOMP vs BPMD ids, names, `updatedAt` (NPQ1, NPQ4, NPQ10, NPQ11) |
 | **A7** | `conn pmd rcvbuf 65536`, `conn pmd deflate off`, `conn pmd close` (check `ws.open` `receiveBufferBytes`), resubscribe many areas, then `conn pmd slow <ms>` (or `pause <s>`) | When does the server give up? Close code and text (`SLOW_CONSUMER`?), frames lost? Without a fixed buffer the OS absorbed 7.6 MB for 10 min (2026-12-04) |
 | **I1** | `send pmd json …`: unknown subscribe type, empty subscribe, duplicate area, `send pmd size 2000000`, `send pmd text hello` | The real server's reaction to malformed or unusual client frames (simulator M2) |
+
+**F1–F3 (and any scenario that tests silence after a reconnect) need `AutoResubscribe` off** (R-31): with it on, the client resubscribes by itself and "nothing arrives until the operator resubscribes" cannot be observed. Check `status` `hooks.autoResubscribe`, or switch it with `conn <c> resub off` before the scenario.
 
 Find area ids with `exec dasub`, then `events type=delivery_area limit=1 wait=10`.
 
@@ -475,6 +496,25 @@ Keep observations (what the data shows) separate from interpretation (what it pr
   - `Pmd:PrintFrames`, `Pmd:SecondConnection` (open PMD2 at startup), `Pmd:ReceiveBufferBytes` (fixed `SO_RCVBUF` for PMD and PMD2, 0 = OS default), `Pmd:Deflate` (default true). The last two can be changed at runtime with `conn <c> rcvbuf` / `deflate`.
   - `Stomp`: `Enabled` (connect at startup), `Host` (SockJS base URL, `wss://` or `ws://`), `Version` (`v1`), `HeartbeatOutgoingMs`, `SsoUrl` (empty = the BPMD one).
   - `Trading:AutoHibe` and `Trading:AbortExisting`.
+  - `Reconnect` (R-32): reconnect back-off. Keys, all optional, defaults = the old behaviour: `InitialDelayMs` (1000), `MaxDelayMs` (30000), `ResetAfterMs` (60000: a connection open this long resets the delay and the attempt counter), `MaxAttempts` (0 = never give up; otherwise `connection.given-up` and the connection is held until `conn <c> resume`), `JitterPercent` (0; ± random share of each delay, 0–50), `ThrottledDelayMs` (0 = off; minimum next delay after a "Login Throttling limit reached" text), `LoginOnceDelayMs` (0 = off; same for "can login only once"), `LoginWarn20s` (8) and `LoginWarn20m` (18) (login counter warnings, global only, record-only). `Pmd:Reconnect` (PMD and PMD2), `Trading:Reconnect` and `Stomp:Reconnect` override the global values key by key. Runtime: `conn <c> backoff`.
+  - `Pmd:AutoResubscribe`, `Stomp:AutoResubscribe` (R-31, default false): after a reconnect (not the first connect of the process), re-send the subscriptions the operator had made with the subscribe commands (`csub`, `dasub`, `lvsub`, `tsub`, `pssub`, `h2hsub`, `atcsub`; STOMP `stomp sub`), in the order contracts, delivery areas, local view (one frame with all areas), the rest in the order made. `send …` injections and server errors never change the set; `lvunsub` / `cunsub` / … remove from it. PMD and PMD2 each keep their own set; TRD has none. Runtime: `conn <c> resub on|off|now|show`.
+  - `Silence` (R-33): `Enabled` (true; record-only `check.silence` events), `Multiplier` (2.0 × the advertised heartbeat interval; 30000 ms if it is 0 or missing), `StompSilenceMs` (60000), `Reconnect` (false; abort and reconnect on silence). Runtime: `conn <c> silence on|off`, `conn <c> silence reconnect on|off`.
+  - **Unattended runs (24 h, nobody to type commands).** Suggested settings; none of them is a default:
+
+    ```json
+    {
+      "BinaryApi": {
+        "Pmd": { "AutoResubscribe": true, "ReceiveBufferBytes": 0, "Deflate": true },
+        "Stomp": { "AutoResubscribe": true, "Reconnect": { "MaxAttempts": 10, "MaxDelayMs": 300000, "LoginOnceDelayMs": 600000 } },
+        "Reconnect": { "MaxDelayMs": 300000, "ThrottledDelayMs": 1200000, "LoginOnceDelayMs": 60000, "JitterPercent": 10 },
+        "Silence": { "Enabled": true, "Multiplier": 2.0, "Reconnect": false },
+        "Recording": { "RotateMinutes": 60, "CompressClosedSegments": true, "CompactDeltas": false }
+      }
+    }
+    ```
+
+    `MaxDelayMs` 300000 matches PowerDesk's own connector (10 s → 5 min). `ThrottledDelayMs` 20 min waits out Nord Pool's 20 logins per 20 minutes per user. STOMP gives up after 10 attempts so that a refused STOMP login cannot eat into the shared login budget; `conn stomp resume` restarts it. Silence reconnect stays off for a passive long run, so a quiet socket is recorded as a finding instead of being hidden; turn it on only for PowerDesk-like recovery. Keep an eye on `status` `logins` and on `logins.warning`.
+  - **Offline testing.** `tools/FakePmdServer` (repository root, see its README) fakes SSO, PMD and a minimal TRD so these features can be tried without Nord Pool: point a scratch copy of the client at it, never at `appsettings.local.json`.
 - **Long runs (24 h):** keep rotation on, consider `CompressClosedSegments` and `CompactDeltas`. With 10 areas the recording grows about 0.9 GB/h uncompressed.
 - **Installed on startup** into the control folder: `bapi.sh`, `README.md` (this guide), `session_report.py` and `extract_evidence.py`. All are overwritten on every start.
 - **Protocol** (for writing your own client):
