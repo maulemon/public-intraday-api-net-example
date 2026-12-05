@@ -27,6 +27,9 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
     private readonly Lock _lock = new();
     private readonly Dictionary<string, string> _subscriptions = new(); // id -> destination
     private int _nextId;
+    private readonly List<string> _desired = []; // destinations the operator subscribed to, in order (R-31)
+    private Dictionary<string, string> _previousSubscriptions = new();
+    private List<(string Destination, string NewId)> _plan = [];
     private volatile bool _stompConnected;
     private volatile bool _receiptSeen;
 
@@ -60,8 +63,50 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
     protected override void OnSessionStarted(string wsSession)
     {
         _stompConnected = false;
-        // Server-side subscriptions die with the socket; like BPMD, nothing is re-subscribed automatically.
-        lock (_lock) _subscriptions.Clear();
+        // Server-side subscriptions die with the socket. Without AutoResubscribe nothing is re-subscribed (R-31).
+        lock (_lock)
+        {
+            _previousSubscriptions = new Dictionary<string, string>(_subscriptions);
+            _subscriptions.Clear();
+        }
+    }
+
+    // Automatic resubscribe (R-31): one SUBSCRIBE per desired destination, with new sub-N ids.
+    protected override bool SupportsResubscribe => true;
+
+    protected override bool DefaultAutoResubscribe => settings.Stomp.AutoResubscribe;
+
+    protected override IReadOnlyList<string> DesiredItems()
+    {
+        lock (_lock) return _desired.ToList();
+    }
+
+    protected override IDictionary<string, object?>? PrepareResubscribe()
+    {
+        lock (_lock)
+        {
+            _plan = _desired.Select(d => (d, $"sub-{Interlocked.Increment(ref _nextId)}")).ToList();
+            var idMap = _plan.Select(p => new
+            {
+                destination = p.Destination,
+                oldId = _subscriptions.FirstOrDefault(s => s.Value == p.Destination).Key
+                        ?? _previousSubscriptions.FirstOrDefault(s => s.Value == p.Destination).Key,
+                newId = p.NewId,
+            }).ToList();
+            return new Dictionary<string, object?> { ["idMap"] = idMap };
+        }
+    }
+
+    protected override async Task SendDesiredAsync(CancellationToken ct)
+    {
+        List<(string Destination, string NewId)> plan;
+        lock (_lock) plan = _plan.ToList();
+        foreach (var (destination, id) in plan)
+        {
+            if (!StompConnected) return;
+            if (!await SendStompAsync("SUBSCRIBE", [("destination", destination), ("id", id)], null, null, ct, auto: true)) return;
+            lock (_lock) _subscriptions[id] = destination;
+        }
     }
 
     /// <summary>R-29: leave cleanly (DISCONNECT with receipt, wait up to 2 s) so the server frees the user's session.</summary>
@@ -133,7 +178,7 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
                     Recorder.RecordControl(LogPrefix, "frame.parse-error", WsSession, new { bytes = raw.Length, error = ex.Message, text });
                     return;
                 }
-                foreach (var f in frames ?? []) HandleStompFrame(f, raw.Length, fragments, frames!.Length);
+                foreach (var f in frames ?? []) await HandleStompFrameAsync(f, raw.Length, fragments, frames!.Length, ct);
                 return;
 
             default:
@@ -142,7 +187,7 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
         }
     }
 
-    private void HandleStompFrame(string frameText, int wsBytes, int fragments, int framesInMessage)
+    private async Task HandleStompFrameAsync(string frameText, int wsBytes, int fragments, int framesInMessage, CancellationToken ct)
     {
         var (command, headers, body) = Parse(frameText);
         var type = command switch
@@ -171,6 +216,7 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
             case "CONNECTED":
                 _stompConnected = true;
                 Log("CONNECTED", $"version={headers.GetValueOrDefault("version")} heart-beat={headers.GetValueOrDefault("heart-beat")}");
+                await HandleConnectedAsync(ct);
                 break;
             case "RECEIPT":
                 _receiptSeen = true;
@@ -232,7 +278,11 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
         var id = $"sub-{Interlocked.Increment(ref _nextId)}";
         var destination = Destination(topic);
         if (!await SendStompAsync("SUBSCRIBE", [("destination", destination), ("id", id)], null, null, ct)) return "not connected";
-        lock (_lock) _subscriptions[id] = destination;
+        lock (_lock)
+        {
+            _subscriptions[id] = destination;
+            if (!_desired.Contains(destination)) _desired.Add(destination);
+        }
         Log("SUB", $"{id} {Recorder.Redactor.Scrub(destination)}");
         return id;
     }
@@ -248,12 +298,16 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
         }
         if (id is null) return $"no subscription '{idOrTopic}' (use 'stomp subs')";
         if (!await SendStompAsync("UNSUBSCRIBE", [("id", id)], null, null, ct)) return "not connected";
-        lock (_lock) _subscriptions.Remove(id);
+        lock (_lock)
+        {
+            if (_subscriptions.TryGetValue(id, out var destination)) _desired.Remove(destination);
+            _subscriptions.Remove(id);
+        }
         return $"unsubscribed {id}";
     }
 
     private async Task<bool> SendStompAsync(string command, (string Key, string Value)[] headers, string? body,
-        string? recordedBody, CancellationToken ct)
+        string? recordedBody, CancellationToken ct, bool auto = false)
     {
         var sb = new StringBuilder(command).Append('\n');
         foreach (var (k, v) in headers) sb.Append(k).Append(':').Append(v).Append('\n');
@@ -270,7 +324,7 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
                 KeyValuePair.Create(h.Key, (JsonNode?)JsonValue.Create(h.Key == AuthHeader ? Redacted : h.Value)))),
             ["body"] = recordedBody is not null ? ParseBody(recordedBody) : body is null ? null : ParseBody(body),
         };
-        Recorder.RecordCustomFrame(LogPrefix, "out", command.ToLowerInvariant(), WsSession, wire.Length, 1, payload.ToJsonString());
+        Recorder.RecordCustomFrame(LogPrefix, "out", command.ToLowerInvariant(), WsSession, wire.Length, 1, payload.ToJsonString(), auto);
         return true;
     }
 }

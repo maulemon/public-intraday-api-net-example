@@ -143,6 +143,9 @@ public class StompSettings
     /// <summary>Optional separate token endpoint for STOMP; empty = the BinaryApi SsoUrl.</summary>
     public string SsoUrl { get; set; } = "";
 
+    /// <summary>After a reconnect, subscribe to the topics the operator had subscribed to (R-31). Off by default.</summary>
+    public bool AutoResubscribe { get; set; }
+
     /// <summary>Reconnect back-off override for STOMP (R-32).</summary>
     public ReconnectSettings Reconnect { get; set; } = new();
 }
@@ -165,6 +168,12 @@ public class PmdSettings
 {
     /// <summary>Open the second PMD connection (PMD2, same user) at startup. Otherwise use <c>conn pmd2 open</c>.</summary>
     public bool SecondConnection { get; set; }
+
+    /// <summary>
+    /// After a reconnect, send the subscriptions the operator had made on that connection again (PMD and PMD2, each with
+    /// its own set; R-31). Off by default: the client then sends nothing after a reconnect. Runtime: <c>conn &lt;c&gt; resub on|off</c>.
+    /// </summary>
+    public bool AutoResubscribe { get; set; }
 
     /// <summary>Reconnect back-off override for PMD and PMD2 (R-32).</summary>
     public ReconnectSettings Reconnect { get; set; } = new();

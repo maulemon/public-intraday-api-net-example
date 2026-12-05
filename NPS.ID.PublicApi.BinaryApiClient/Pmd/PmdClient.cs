@@ -28,6 +28,8 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
     /// <summary>When false, market data frames are recorded but not printed (console output is slow at high rates).</summary>
     public bool PrintFrames { get; set; } = settings.Pmd.PrintFrames;
 
+    private readonly DesiredSubscriptions _desired = new();
+
     private CheckReporter? _checks;
     private LocalViewState? _localView;
     private ContractObserver? _contractObserver;
@@ -54,11 +56,28 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
 
     protected override bool DefaultDeflate => settings.Pmd.Deflate;
 
+    // Automatic resubscribe (R-31): this connection's own desired set; see DesiredSubscriptions.
+    protected override bool SupportsResubscribe => true;
+
+    protected override bool DefaultAutoResubscribe => settings.Pmd.AutoResubscribe;
+
+    protected override IReadOnlyList<string> DesiredItems() => _desired.Items();
+
+    protected override async Task SendDesiredAsync(CancellationToken ct)
+    {
+        foreach (var (frame, lvAreas) in _desired.Frames())
+        {
+            if (!await SendAsync(frame, ct, auto: true)) return;
+            // Handled exactly like an operator 'lvsub': the next snapshot frames start a new burst.
+            if (lvAreas is not null) LocalView.Subscribed(lvAreas);
+        }
+    }
+
     protected override MessageParser FrameParser => ServerFrame.Parser;
 
     protected override Google.Protobuf.Reflection.MessageDescriptor ClientFrameDescriptor => ClientFrame.Descriptor;
 
-    protected override Task OnFrameAsync(IMessage frame, CancellationToken ct)
+    protected override async Task OnFrameAsync(IMessage frame, CancellationToken ct)
     {
         var serverFrame = (ServerFrame)frame;
         MeasureRate(serverFrame);
@@ -67,6 +86,7 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
         {
             case ServerFrame.PayloadOneofCase.Connected:
                 Log("CONNECTED", $"heartbeat_interval_ms={serverFrame.Connected.HeartbeatIntervalMs}");
+                await HandleConnectedAsync(ct);
                 break;
 
             case ServerFrame.PayloadOneofCase.Heartbeat:
@@ -111,8 +131,6 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
                 if (PrintFrames) PmdPrinters.PrintAtcCapacity(serverFrame.AtcCapacity);
                 break;
         }
-
-        return Task.CompletedTask;
     }
 
     private void MeasureRate(ServerFrame f)
@@ -160,6 +178,7 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
             }, ct))
         {
             LocalView.Subscribed(areaList);
+            _desired.AddLocalView(areaList);
             Log("LV-SUB", $"areas=[{string.Join(", ", areaList)}]");
         }
     }
@@ -174,6 +193,7 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
             }, ct))
         {
             LocalView.Unsubscribed(areaList); // R-01: a later re-subscribe starts from its snapshot
+            _desired.RemoveLocalView(areaList);
             Log("LV-UNSUB", areaList.Count == 0 ? "all areas" : $"areas=[{string.Join(", ", areaList)}]");
         }
     }
@@ -183,13 +203,19 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
     public async Task SubscribeDeliveryAreaAsync(CancellationToken ct)
     {
         if (await SendAsync(new ClientFrame { Subscribe = new Subscribe { DeliveryArea = new DeliveryAreaSubscription() } }, ct))
+        {
+            _desired.SetDeliveryAreas(true);
             Log("DA-SUB", "subscribed");
+        }
     }
 
     public async Task UnsubscribeDeliveryAreaAsync(CancellationToken ct)
     {
         if (await SendAsync(new ClientFrame { Unsubscribe = new Unsubscribe { DeliveryArea = new DeliveryAreaSubscription() } }, ct))
+        {
+            _desired.SetDeliveryAreas(false);
             Log("DA-UNSUB", "unsubscribed");
+        }
     }
 
     // ── Contract ────────────────────────────────────────────────────────────
@@ -197,13 +223,19 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
     public async Task SubscribeContractAsync(CancellationToken ct)
     {
         if (await SendAsync(new ClientFrame { Subscribe = new Subscribe { Contract = new ContractSubscription() } }, ct))
+        {
+            _desired.SetContracts(true);
             Log("C-SUB", "subscribed");
+        }
     }
 
     public async Task UnsubscribeContractAsync(CancellationToken ct)
     {
         if (await SendAsync(new ClientFrame { Unsubscribe = new Unsubscribe { Contract = new ContractSubscription() } }, ct))
+        {
+            _desired.SetContracts(false);
             Log("C-UNSUB", "unsubscribed");
+        }
     }
 
     // ── Ticker ──────────────────────────────────────────────────────────────
@@ -211,13 +243,19 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
     public async Task SubscribeTickerAsync(CancellationToken ct)
     {
         if (await SendAsync(new ClientFrame { Subscribe = new Subscribe { Ticker = new TickerSubscription() } }, ct))
+        {
+            _desired.SetTicker(true);
             Log("T-SUB", "subscribed");
+        }
     }
 
     public async Task UnsubscribeTickerAsync(CancellationToken ct)
     {
         if (await SendAsync(new ClientFrame { Unsubscribe = new Unsubscribe { Ticker = new TickerSubscription() } }, ct))
+        {
+            _desired.SetTicker(false);
             Log("T-UNSUB", "unsubscribed");
+        }
     }
 
     // ── Public Statistics ───────────────────────────────────────────────────
@@ -229,7 +267,10 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
             {
                 Subscribe = new Subscribe { PublicStatistic = new PublicStatisticSubscription { DeliveryAreas = { areaList } } }
             }, ct))
+        {
+            _desired.AddPublicStatistic(areaList);
             Log("PS-SUB", $"areas=[{string.Join(", ", areaList)}]");
+        }
     }
 
     public async Task UnsubscribePublicStatisticAsync(IEnumerable<int> areas, CancellationToken ct)
@@ -239,7 +280,10 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
             {
                 Unsubscribe = new Unsubscribe { PublicStatistic = new PublicStatisticSubscription { DeliveryAreas = { areaList } } }
             }, ct))
+        {
+            _desired.RemovePublicStatistic(areaList);
             Log("PS-UNSUB", areaList.Count == 0 ? "all areas" : $"areas=[{string.Join(", ", areaList)}]");
+        }
     }
 
     // ── H2H Capacity ────────────────────────────────────────────────────────
@@ -251,7 +295,10 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
             {
                 Subscribe = new Subscribe { H2HCapacity = new H2HCapacitySubscription { Flows = { requestList } } }
             }, ct))
+        {
+            _desired.AddCapacity(atc: false, requestList);
             Log("H2H-SUB", FormatCapacityRequests(requestList));
+        }
     }
 
     public async Task UnsubscribeH2HCapacityAsync(IEnumerable<CapacityFlow> requests, CancellationToken ct)
@@ -261,7 +308,10 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
             {
                 Unsubscribe = new Unsubscribe { H2HCapacity = new H2HCapacitySubscription { Flows = { requestList } } }
             }, ct))
+        {
+            _desired.RemoveCapacity(atc: false, requestList);
             Log("H2H-UNSUB", requestList.Count == 0 ? "all H2H capacity areas" : FormatCapacityRequests(requestList));
+        }
     }
 
     // ── ATC Capacity ────────────────────────────────────────────────────────
@@ -273,7 +323,10 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
             {
                 Subscribe = new Subscribe { AtcCapacity = new AtcCapacitiesSubscription { Flows = { requestList } } }
             }, ct))
+        {
+            _desired.AddCapacity(atc: true, requestList);
             Log("ATC-SUB", FormatCapacityRequests(requestList));
+        }
     }
 
     public async Task UnsubscribeAtcCapacityAsync(IEnumerable<CapacityFlow> requests, CancellationToken ct)
@@ -283,7 +336,10 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
             {
                 Unsubscribe = new Unsubscribe { AtcCapacity = new AtcCapacitiesSubscription { Flows = { requestList } } }
             }, ct))
+        {
+            _desired.RemoveCapacity(atc: true, requestList);
             Log("ATC-UNSUB", requestList.Count == 0 ? "all ATC capacity areas" : FormatCapacityRequests(requestList));
+        }
     }
 
     // -------------------------------------------------------------------------

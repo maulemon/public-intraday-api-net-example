@@ -16,7 +16,8 @@ public sealed record RecordedEvent(long Seq, string Conn, string Dir, string Typ
 /// <param name="WsSession">Session id of the WebSocket the frame travelled on (changes on reconnect).</param>
 /// <param name="UnknownFields">True when the frame carried fields not present in the compiled .proto schema.</param>
 /// <param name="Injected">True for frames sent with the <c>send</c> command (hand-built / raw injection).</param>
-public sealed record FrameMeta(byte[] Raw, int Fragments, string? WsSession, bool UnknownFields = false, bool Injected = false);
+/// <param name="Auto">True for frames the client sent by itself on the operator's behalf (automatic resubscribe, R-31).</param>
+public sealed record FrameMeta(byte[] Raw, int Fragments, string? WsSession, bool UnknownFields = false, bool Injected = false, bool Auto = false);
 
 /// <summary>
 /// Persists everything observable about all connections into a per-run session folder, and keeps the most
@@ -147,6 +148,7 @@ public sealed class FrameRecorder : IAsyncDisposable
             if (meta.Fragments != 1) w.WriteNumber("fragments", meta.Fragments);
             if (meta.UnknownFields) w.WriteBoolean("unknownFields", true);
             if (meta.Injected) w.WriteBoolean("injected", true);
+            if (meta.Auto) w.WriteBoolean("auto", true);
             if (rawRemoved) w.WriteBoolean("rawRemoved", true);
             if (includeRaw) w.WriteString("raw", Convert.ToBase64String(raw!));
             if (withFrame)
@@ -174,7 +176,7 @@ public sealed class FrameRecorder : IAsyncDisposable
     /// (after username redaction).
     /// </summary>
     public RecordedEvent RecordCustomFrame(string conn, string dir, string type, string? wsSession,
-        int bytes, int fragments, string payloadJson)
+        int bytes, int fragments, string payloadJson, bool auto = false)
     {
         payloadJson = Redactor.Scrub(payloadJson);
         var evt = Append(conn, dir, type, null, w =>
@@ -182,6 +184,7 @@ public sealed class FrameRecorder : IAsyncDisposable
             w.WriteString("wsSession", wsSession);
             w.WriteNumber("bytes", bytes);
             if (fragments != 1) w.WriteNumber("fragments", fragments);
+            if (auto) w.WriteBoolean("auto", true);
             w.WritePropertyName("frame");
             w.WriteRawValue(payloadJson, skipInputValidation: true);
         });

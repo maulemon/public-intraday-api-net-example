@@ -211,7 +211,7 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
 
     private async Task ConnAsync(string[] args, CancellationToken ct)
     {
-        const string usage = $"Usage: conn <{Connections.Names}> <close|abort|hold|resume|refresh [bad|skip]|slow <ms>|pause <s>|rcvbuf <bytes>|deflate on|off|backoff [k=v …]> " +
+        const string usage = $"Usage: conn <{Connections.Names}> <close|abort|hold|resume|refresh [bad|skip]|slow <ms>|pause <s>|rcvbuf <bytes>|deflate on|off|backoff [k=v …]|resub on|off|now|show> " +
                              "(pmd2 and stomp also: open|stop)";
         if (args.Length < 2) throw new CommandException(usage);
         var target = connections.Find(args[0]) ?? throw new CommandException(usage);
@@ -384,6 +384,9 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
               conn <c> deflate on|off  permessage-deflate from the next connection
               conn <c> backoff [max=<ms> attempts=<n> initial=<ms> reset=<ms> jitter=<pct> throttled=<ms> loginonce=<ms>]
                                      Show / change the reconnect back-off (attempts=0: never give up)
+              conn <c> resub on|off|now|show
+                                     Automatic resubscribe after a reconnect (pmd, pmd2, stomp; default off): switch, send the
+                                     desired set now (live session: 'already exists' errors), or print the set
               conn pmd2|stomp open|stop  Start / stop the optional connections
 
             Injection & recording:

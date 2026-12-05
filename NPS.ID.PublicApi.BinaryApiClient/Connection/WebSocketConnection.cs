@@ -33,6 +33,13 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     private string? _lastCloseDescription;
     private TimeSpan _lastConnectedFor;
 
+    // Automatic resubscribe (R-31).
+    private bool? _autoResubscribe;
+    private int _sessionCount;
+    private string? _lastOpenedSession;
+    private string? _previousOpenedSession;
+    private volatile bool _resumedPending;
+
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private ClientWebSocket? _ws;
     private string? _wsSession;
@@ -93,6 +100,8 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
                 receiveBufferBytes = ReceiveBufferBytes,
                 deflate = Deflate,
                 backoff = BackoffStatus(),
+                autoResubscribe = SupportsResubscribe ? AutoResubscribe : (bool?)null,
+                desiredSubscriptions = SupportsResubscribe ? DesiredItems() : null,
             };
         }
     }
@@ -212,6 +221,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
                 try { await _resumed.Task.WaitAsync(ct); } catch (OperationCanceledException) { break; }
                 recorder.RecordControl(LogPrefix, "connection.resumed", _wsSession, new { });
                 firstFailureAt = null;
+                _resumedPending = true;
             }
 
             _endReason = null;
@@ -419,6 +429,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// pause &lt;s&gt; — stop reading for this many seconds, once.
     /// rcvbuf &lt;bytes&gt; — fixed TCP receive buffer from the next connection (0 = OS default).
     /// deflate on|off — offer permessage-deflate from the next connection.
+    /// resub on|off|now|show — automatic resubscribe after a reconnect (R-31; pmd, pmd2, stomp).
     /// backoff [max=&lt;ms&gt; attempts=&lt;n&gt; initial=&lt;ms&gt; reset=&lt;ms&gt; jitter=&lt;pct&gt; throttled=&lt;ms&gt; loginonce=&lt;ms&gt;] — show / change the reconnect back-off (R-32).
     /// </summary>
     public async Task<string> ControlAsync(string action, string[] args, CancellationToken ct)
@@ -505,6 +516,9 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
                 };
                 return $"permessage-deflate {(_deflate.Value ? "on" : "off")} from the next connection (conn … close to reconnect now)";
 
+            case "resub":
+                return await ResubControlAsync(args, ct);
+
             case "backoff":
             {
                 if (args.Length > 0) _backoff.Apply(args);
@@ -515,7 +529,101 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             }
 
             default:
-                throw new ArgumentException($"Unknown action '{action}'. Use close|abort|hold|resume|refresh|slow|pause|rcvbuf|deflate|backoff.");
+                throw new ArgumentException($"Unknown action '{action}'. Use close|abort|hold|resume|refresh|slow|pause|rcvbuf|deflate|backoff|resub.");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Automatic resubscribe (R-31)
+    // -------------------------------------------------------------------------
+
+    /// <summary>True for connections that keep a desired subscription set (PMD, PMD2, STOMP).</summary>
+    protected virtual bool SupportsResubscribe => false;
+
+    /// <summary>Configured default of the automatic resubscribe switch (off).</summary>
+    protected virtual bool DefaultAutoResubscribe => false;
+
+    /// <summary>The desired subscription set as readable items, in send order.</summary>
+    protected virtual IReadOnlyList<string> DesiredItems() => [];
+
+    /// <summary>Called right before the event is recorded; returns extra event fields (STOMP: the old → new id map).</summary>
+    protected virtual IDictionary<string, object?>? PrepareResubscribe() => null;
+
+    /// <summary>Sends the desired set as subscribe frames marked <c>auto</c>, in the documented order.</summary>
+    protected virtual Task SendDesiredAsync(CancellationToken ct) => Task.CompletedTask;
+
+    /// <summary>Whether the next <c>connected</c> of a reconnect resubscribes (<c>conn … resub on|off</c>).</summary>
+    public bool AutoResubscribe => _autoResubscribe ?? DefaultAutoResubscribe;
+
+    /// <summary>
+    /// Derived classes call this when the server's <c>connected</c> (STOMP <c>CONNECTED</c>) arrives. On every session
+    /// after the first of this process it resubscribes, or records what was not resubscribed.
+    /// </summary>
+    protected async Task HandleConnectedAsync(CancellationToken ct)
+    {
+        var resumed = _resumedPending;
+        _resumedPending = false;
+        if (!SupportsResubscribe || _sessionCount <= 1) return;
+
+        var items = DesiredItems();
+        if (items.Count == 0) return;
+
+        if (!AutoResubscribe)
+        {
+            recorder.RecordControl(LogPrefix, "resubscribe.skipped", _wsSession, new { conn = LogPrefix, wsSession = _wsSession, items });
+            return;
+        }
+
+        await ResubscribeAsync(resumed ? "resume" : "reconnect", ct);
+    }
+
+    private async Task<int> ResubscribeAsync(string trigger, CancellationToken ct)
+    {
+        var items = DesiredItems();
+        if (items.Count == 0) return 0;
+
+        var data = new Dictionary<string, object?>
+        {
+            ["conn"] = LogPrefix,
+            ["wsSession"] = _wsSession,
+            ["previousWsSession"] = _previousOpenedSession,
+            ["items"] = items,
+            ["trigger"] = trigger,
+        };
+        if (PrepareResubscribe() is { } extra)
+            foreach (var (k, v) in extra) data[k] = v;
+
+        recorder.RecordControl(LogPrefix, "resubscribe.auto", _wsSession, data);
+        Log("RESUB", recorder.Redactor.Scrub($"{trigger}: {string.Join(", ", items)}"));
+        await SendDesiredAsync(ct);
+        return items.Count;
+    }
+
+    private async Task<string> ResubControlAsync(string[] args, CancellationToken ct)
+    {
+        if (!SupportsResubscribe)
+            throw new ArgumentException($"resub is not supported on {LogPrefix.ToLowerInvariant()} (pmd, pmd2 and stomp only).");
+
+        switch (args.FirstOrDefault()?.ToLowerInvariant())
+        {
+            case "on":
+                _autoResubscribe = true;
+                return "auto resubscribe on (from the next 'connected' of a reconnect)";
+            case "off":
+                _autoResubscribe = false;
+                return "auto resubscribe off";
+            case "now":
+            {
+                if (!IsConnected) return "not connected";
+                var n = await ResubscribeAsync("manual", ct);
+                return n == 0
+                    ? "nothing to send (the desired set is empty)"
+                    : $"sent {n} item(s); a live session answers 'already exists' for subscriptions that are still active";
+            }
+            case "show":
+                return recorder.Redactor.Scrub($"auto resubscribe {(AutoResubscribe ? "on" : "off")}; desired: [{string.Join(", ", DesiredItems())}]");
+            default:
+                throw new ArgumentException($"Usage: conn <pmd|pmd2|stomp> resub on|off|now|show");
         }
     }
 
@@ -627,11 +735,11 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// <summary>
     /// Serialises and sends a protobuf frame. Returns false (and logs) when not connected.
     /// </summary>
-    protected async Task<bool> SendAsync(IMessage frame, CancellationToken ct)
+    protected async Task<bool> SendAsync(IMessage frame, CancellationToken ct, bool auto = false)
     {
         var bytes = frame.ToByteArray();
         if (!await SendBytesAsync(bytes, WebSocketMessageType.Binary, ct)) return false;
-        recorder.Record(LogPrefix, "out", frame, new FrameMeta(bytes, 1, _wsSession));
+        recorder.Record(LogPrefix, "out", frame, new FrameMeta(bytes, 1, _wsSession, Auto: auto));
         return true;
     }
 
@@ -785,6 +893,9 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         }
 
         _ws = webSocket;
+        _sessionCount++;
+        _previousOpenedSession = _lastOpenedSession;
+        _lastOpenedSession = sessionId;
         Log("CONNECT", "WebSocket open");
         recorder.RecordControl(LogPrefix, "ws.open", sessionId, new
         {
