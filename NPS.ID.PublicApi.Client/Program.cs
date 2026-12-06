@@ -1,11 +1,15 @@
 ﻿// See https://aka.ms/new-console-template for more information
 
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using NPS.ID.PublicApi.Client;
 
 var builder = Host.CreateApplicationBuilder(args);
+
+// Git-ignored overrides (credentials etc.)
+builder.Configuration.AddJsonFile("appsettings.local.json", optional: true, reloadOnChange: false);
 
 builder.Logging.AddConsole();
 
