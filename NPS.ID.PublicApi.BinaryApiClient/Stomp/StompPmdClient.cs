@@ -53,6 +53,9 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
     /// <summary>STOMP counts a login when the CONNECT frame is sent, not at the WebSocket upgrade (R-32).</summary>
     protected override bool CountsLoginOnUpgrade => false;
 
+    /// <summary>The SockJS URL carries its own session id; <c>conn stomp session</c> is not supported (R-41).</summary>
+    protected override bool SupportsSessionReuse => false;
+
     protected override long DefaultSilenceThresholdMs => settings.Silence.StompSilenceMs;
 
     protected override MessageParser FrameParser => Google.Protobuf.WellKnownTypes.Empty.Parser; // unused

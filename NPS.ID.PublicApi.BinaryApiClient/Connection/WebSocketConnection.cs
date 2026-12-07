@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IdentityModel.Tokens.Jwt;
+using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using Google.Protobuf;
@@ -79,6 +80,13 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     private int? _receiveBufferBytes;
     private bool? _deflate;
 
+    // Socket endpoints of the current (or last) WebSocket (R-41), "ip:port".
+    private volatile string? _localEndPoint;
+    private volatile string? _remoteEndPoint;
+
+    // Session-id reuse (R-41): the next connect uses the current wsSession id once ('conn … session keep').
+    private volatile bool _reuseSessionNext;
+
     // Sends at least this large get a send.start ctl event first (R-25): the server may react (close) before
     // the send completes and the out frame is recorded.
     private const int LargeSendBytes = 64 * 1024;
@@ -95,6 +103,12 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
 
     /// <summary>Session id used in the URL of the current (or last) WebSocket.</summary>
     public string? WsSession => _wsSession;
+
+    /// <summary>Local socket endpoint (<c>ip:port</c>) of the current (or last) WebSocket (R-41).</summary>
+    public string? LocalEndPoint => _localEndPoint;
+
+    /// <summary>Remote socket endpoint (<c>ip:port</c>) of the current (or last) WebSocket (R-41).</summary>
+    public string? RemoteEndPoint => _remoteEndPoint;
 
     /// <summary>Recording seq of the frame currently being handled.</summary>
     protected long CurrentFrameSeq { get; set; }
@@ -126,6 +140,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
                 deflate = Deflate,
                 backoff = BackoffStatus(),
                 silence = SilenceStatus(),
+                sessionReuseNext = SupportsSessionReuse ? _reuseSessionNext : (bool?)null,
                 autoResubscribe = SupportsResubscribe ? AutoResubscribe : (bool?)null,
                 desiredSubscriptions = SupportsResubscribe ? DesiredItems() : null,
             };
@@ -172,6 +187,9 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// The connection is torn down as soon as any returned task completes.
     /// </summary>
     protected virtual IEnumerable<Task> StartConnectionLoops(CancellationToken ct) => [];
+
+    /// <summary>True when the session id in the URL can be reused on the next connect (<c>conn … session keep</c>, R-41): PMD, PMD2, TRD.</summary>
+    protected virtual bool SupportsSessionReuse => true;
 
     /// <summary>True when an HTTP 101 upgrade counts as a login (PMD, PMD2, TRD); STOMP counts its CONNECT frame instead (R-32).</summary>
     protected virtual bool CountsLoginOnUpgrade => true;
@@ -459,6 +477,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// deflate on|off — offer permessage-deflate from the next connection.
     /// silence on|off | silence reconnect on|off — silence check switch (R-33).
     /// resub on|off|now|show — automatic resubscribe after a reconnect (R-31; pmd, pmd2, stomp).
+    /// session keep|new|show — reuse the current wsSession id on the next connect, once (R-41; pmd, pmd2, trd).
     /// backoff [max=&lt;ms&gt; attempts=&lt;n&gt; initial=&lt;ms&gt; reset=&lt;ms&gt; jitter=&lt;pct&gt; throttled=&lt;ms&gt; loginonce=&lt;ms&gt;] — show / change the reconnect back-off (R-32).
     /// </summary>
     public async Task<string> ControlAsync(string action, string[] args, CancellationToken ct)
@@ -555,6 +574,9 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             case "silence":
                 return SilenceControl(args);
 
+            case "session":
+                return SessionControl(args);
+
             case "backoff":
             {
                 if (args.Length > 0) _backoff.Apply(args);
@@ -565,9 +587,42 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             }
 
             default:
-                throw new ArgumentException($"Unknown action '{action}'. Use close|abort|hold|resume|refresh|slow|pause|rcvbuf|deflate|backoff|resub|silence.");
+                throw new ArgumentException($"Unknown action '{action}'. Use close|abort|hold|resume|refresh|slow|pause|rcvbuf|deflate|backoff|resub|silence|session.");
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Session-id reuse (R-41)
+    // -------------------------------------------------------------------------
+
+    private string SessionControl(string[] args)
+    {
+        if (!SupportsSessionReuse)
+            throw new ArgumentException($"session is not supported on {LogPrefix.ToLowerInvariant()} (pmd, pmd2 and trd only).");
+        switch (args.FirstOrDefault()?.ToLowerInvariant())
+        {
+            case "keep":
+                if (_wsSession is null) throw new InvalidOperationException("No session id yet (never connected).");
+                _reuseSessionNext = true;
+                return $"the next connect reuses session id {_wsSession} (once)";
+            case "new":
+                _reuseSessionNext = false;
+                return "the next connect uses a new session id";
+            case "show":
+                return $"session id {_wsSession ?? "(none)"}; next connect: {(_reuseSessionNext ? "reuse it" : "new id")}; local {_localEndPoint ?? "-"} remote {_remoteEndPoint ?? "-"}";
+            default:
+                throw new ArgumentException("Usage: conn <pmd|trd|pmd2> session keep|new|show");
+        }
+    }
+
+    /// <summary><c>ip:port</c>; an IPv4-mapped IPv6 address is written as IPv4.</summary>
+    private static string? FormatEndPoint(EndPoint? endPoint) => endPoint switch
+    {
+        IPEndPoint ip when ip.Address.IsIPv4MappedToIPv6 => new IPEndPoint(ip.Address.MapToIPv4(), ip.Port).ToString(),
+        IPEndPoint ip => ip.ToString(),
+        null => null,
+        var other => other.ToString(),
+    };
 
     // -------------------------------------------------------------------------
     // Refresh with the same token and refresh burst (R-34)
@@ -1066,7 +1121,14 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// <returns>How long the WebSocket was open.</returns>
     private async Task<TimeSpan> ConnectAndRunAsync(string token, CancellationToken ct)
     {
-        var sessionId = Guid.NewGuid().ToString("N");
+        var reuse = _reuseSessionNext && _wsSession is not null && SupportsSessionReuse;
+        _reuseSessionNext = false;
+        var sessionId = reuse ? _wsSession! : Guid.NewGuid().ToString("N");
+        if (reuse)
+        {
+            Log("SESSION", $"reusing session id {sessionId}");
+            recorder.RecordControl(LogPrefix, "session.reuse", sessionId, new { conn = LogPrefix, wsSession = sessionId });
+        }
         var isReconnect = _attempt > 0;
         var uri = BuildUri(sessionId, isReconnect);
         _attempt++;
@@ -1082,29 +1144,33 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         var deflate = Deflate ? new WebSocketDeflateOptions() : null;
         webSocket.Options.DangerousDeflateOptions = deflate;
 
-        // A fixed SO_RCVBUF needs our own socket, set before connecting (the TCP window scale is negotiated then).
+        // Our own socket (R-41): its endpoints are recorded, and a fixed SO_RCVBUF must be set before connecting (the TCP
+        // window scale is negotiated then). rcvbuf 0 leaves the OS default (auto-tuning).
         var receiveBufferBytes = ReceiveBufferBytes;
         int? effectiveReceiveBuffer = null;
-        using var invoker = receiveBufferBytes > 0
-            ? new HttpMessageInvoker(new SocketsHttpHandler
+        string? localEndPoint = null, remoteEndPoint = null;
+        using var invoker = new HttpMessageInvoker(new SocketsHttpHandler
+        {
+            PooledConnectionLifetime = TimeSpan.Zero, // as ClientWebSocket's own handler
+            ConnectCallback = async (context, token) =>
             {
-                ConnectCallback = async (context, token) =>
+                var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                if (receiveBufferBytes > 0) socket.ReceiveBufferSize = receiveBufferBytes;
+                try
                 {
-                    var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true, ReceiveBufferSize = receiveBufferBytes };
-                    try
-                    {
-                        await socket.ConnectAsync(context.DnsEndPoint, token);
-                        effectiveReceiveBuffer = socket.ReceiveBufferSize;
-                        return new NetworkStream(socket, ownsSocket: true);
-                    }
-                    catch
-                    {
-                        socket.Dispose();
-                        throw;
-                    }
-                },
-            })
-            : null;
+                    await socket.ConnectAsync(context.DnsEndPoint, token);
+                    if (receiveBufferBytes > 0) effectiveReceiveBuffer = socket.ReceiveBufferSize;
+                    localEndPoint = FormatEndPoint(socket.LocalEndPoint);
+                    remoteEndPoint = FormatEndPoint(socket.RemoteEndPoint);
+                    return new NetworkStream(socket, ownsSocket: true);
+                }
+                catch
+                {
+                    socket.Dispose();
+                    throw;
+                }
+            },
+        });
 
         Log("CONNECT", uri.ToString());
         recorder.RecordControl(LogPrefix, "ws.connecting", sessionId, new
@@ -1125,8 +1191,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         var sw = Stopwatch.StartNew();
         try
         {
-            if (invoker is null) await webSocket.ConnectAsync(uri, ct);
-            else await webSocket.ConnectAsync(uri, invoker, ct);
+            await webSocket.ConnectAsync(uri, invoker, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
@@ -1143,6 +1208,8 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         }
 
         _ws = webSocket;
+        _localEndPoint = localEndPoint;
+        _remoteEndPoint = remoteEndPoint;
         _silenceArmed = false;
         _silenceOpen = false;
         _silenceSessionEpisodes = 0;
@@ -1157,6 +1224,8 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             responseHeaders = webSocket.HttpResponseHeaders,
             subProtocol = webSocket.SubProtocol,
             receiveBufferBytes = effectiveReceiveBuffer, // as reported by the OS (Linux doubles the request)
+            localEndPoint,
+            remoteEndPoint,
         });
         webSocket.HttpResponseHeaders = null; // release, as recommended by the API
         if (CountsLoginOnUpgrade) logins?.Record(LogPrefix);

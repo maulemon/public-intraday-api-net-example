@@ -239,7 +239,8 @@ public sealed class ControlServer(
         recording = new { redact = recorder.Redactor.Enabled, includeRaw = recorder.IncludeRaw, files = recorder.DiskConnections },
         pmd = new
         {
-            connected = pmd.IsConnected, wsSession = pmd.WsSession, printFrames = pmd.PrintFrames,
+            connected = pmd.IsConnected, wsSession = pmd.WsSession, local = pmd.LocalEndPoint, remote = pmd.RemoteEndPoint,
+            printFrames = pmd.PrintFrames,
             contracts = pmd.Contracts.Count, tradableContracts = pmd.Contracts.GetTradable().Count,
             framesPerSec1m = Math.Round(pmd.Rates.FramesPerSecond1m(), 2),
             hooks = pmd.TestHooks,
@@ -247,6 +248,7 @@ public sealed class ControlServer(
         pmd2 = new
         {
             running = connections.Pmd2.IsRunning, connected = connections.Pmd2.IsConnected, wsSession = connections.Pmd2.WsSession,
+            local = connections.Pmd2.LocalEndPoint, remote = connections.Pmd2.RemoteEndPoint,
             contracts = connections.Pmd2.Contracts.Count,
             framesPerSec1m = Math.Round(connections.Pmd2.Rates.FramesPerSecond1m(), 2),
             hooks = connections.Pmd2.TestHooks,
@@ -255,12 +257,15 @@ public sealed class ControlServer(
         {
             running = connections.Stomp.IsRunning, connected = connections.Stomp.IsConnected,
             stompConnected = connections.Stomp.StompConnected, wsSession = connections.Stomp.WsSession,
+            local = connections.Stomp.LocalEndPoint, remote = connections.Stomp.RemoteEndPoint,
             subscriptions = connections.Stomp.Subscriptions, hooks = connections.Stomp.TestHooks,
         },
         trading = new
         {
             connected = trading.IsConnected,
             wsSession = trading.WsSession,
+            local = trading.LocalEndPoint,
+            remote = trading.RemoteEndPoint,
             orders = trading.Orders.Count,
             lastEnteredClientOrderId = trading.Orders.LastEnteredClientOrderId,
             configurationLoaded = trading.Configuration.HasData,
@@ -595,7 +600,7 @@ public sealed class ControlServer(
                               out: connect subscribe unsubscribe send
                       ctl:    scenario.mark control.request control.started guard.* checks.snapshot (conn ALL)
                               contract.added contract.state-change check.localview check.contract check.cross
-                              client.action connection.held connection.resumed receive.paused receive.resumed
+                              client.action connection.held connection.resumed receive.paused receive.resumed session.reuse
                               token.bad-refresh token.refresh-skipped token.expired ws.injected sockjs.open sockjs.close
                               sso.request sso.token sso.error ws.connecting ws.open ws.handshake-failed ws.close-sent
                               ws.close ws.ended ws.error ws.text-frame frame.parse-error reconnect.wait connection.stopped
