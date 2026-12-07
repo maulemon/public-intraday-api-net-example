@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using Extend;
 using Microsoft.Extensions.Logging;
@@ -16,6 +17,7 @@ using NPS.ID.PublicApi.Client.Connection.Storage;
 using NPS.ID.PublicApi.Client.Connection.Subscriptions;
 using NPS.ID.PublicApi.Client.Connection.Subscriptions.Helpers;
 using NPS.ID.PublicApi.Client.Connection.Subscriptions.Requests;
+using NPS.ID.PublicApi.Client.Recording;
 using NPS.ID.PublicApi.Client.Security.Options;
 
 namespace NPS.ID.PublicApi.Client;
@@ -25,6 +27,7 @@ public class ApplicationWorker
     private readonly ILogger<ApplicationWorker> _logger;
     private readonly DemoOptions _demoOptions;
     private readonly EndpointsOptions _endpointsOptions;
+    private readonly SessionRecorder _recorder;
 
     private readonly JsonSerializerOptions _settings = new()
     {
@@ -52,11 +55,13 @@ public class ApplicationWorker
         IOptions<CredentialsOptions> credentialsOptions,
         IOptions<DemoOptions> demoOptions,
         IOptions<EndpointsOptions> endpointsOptions,
+        SessionRecorder recorder,
         StompClientFactory clientFactory)
     {
         _logger = logger;
         _demoOptions = demoOptions.Value;
         _endpointsOptions = endpointsOptions.Value;
+        _recorder = recorder;
         _cancellationTokenSource = new CancellationTokenSource();
         _clientFactory = clientFactory;
         _subscribeRequestBuilder = SubscribeRequestBuilder.CreateBuilder(credentialsOptions.Value.UserName, Version);
@@ -84,6 +89,8 @@ public class ApplicationWorker
         {
             return;
         }
+
+        StartRecording(useMarketData, useTrading, tradingSubscriptions);
 
         var marketDataClient = useMarketData
             ? await _clientFactory.CreateAsync(WebSocketClientTarget.MARKET_DATA, _clientId, _cancellationTokenSource.Token)
@@ -196,6 +203,35 @@ public class ApplicationWorker
         }
 
         _cancellationTokenSource.Token.WaitHandle.WaitOne();
+    }
+
+    private static readonly string[] MarketDataSubscriptions =
+    [
+        "deliveryAreas", "contracts", $"localView:{DemoArea}", "ticker", "myTicker", $"publicStatistics:{DemoArea}",
+        $"capacities:{DemoArea}", $"atcCapacities:{DemoArea}"
+    ];
+
+    private void StartRecording(bool useMarketData, bool useTrading, HashSet<string> tradingSubscriptions)
+    {
+        JsonObject Endpoint(WebSocketOptions options, bool enabled) => new()
+        {
+            ["enabled"] = enabled,
+            ["host"] = options?.Host,
+            ["port"] = options?.SslPort,
+            ["tls"] = options?.UseTls
+        };
+
+        _recorder.Start(new JsonObject
+        {
+            ["endpoints"] = new JsonObject
+            {
+                ["trading"] = Endpoint(_endpointsOptions.Trading, useTrading),
+                ["marketData"] = Endpoint(_endpointsOptions.MarketData, useMarketData)
+            },
+            ["tradingSubscriptions"] = useTrading ? new JsonArray(tradingSubscriptions.Select(s => (JsonNode)s).ToArray()) : new JsonArray(),
+            ["marketDataSubscriptions"] = useMarketData ? new JsonArray(MarketDataSubscriptions.Select(s => (JsonNode)s).ToArray()) : new JsonArray(),
+            ["demoSendOrders"] = _demoOptions.SendOrders
+        });
     }
 
     /// <summary>The trading subscriptions to make, or null (after logging an error) when a configured name is unknown.</summary>

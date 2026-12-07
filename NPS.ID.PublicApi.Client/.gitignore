@@ -1,3 +1,6 @@
 
 # Local overrides with credentials
 appsettings.local.json
+
+# Default recording folder
+recordings/

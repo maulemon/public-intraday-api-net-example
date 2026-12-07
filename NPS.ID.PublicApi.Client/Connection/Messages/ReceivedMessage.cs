@@ -1,3 +1,4 @@
+using System.Text;
 using Microsoft.IO;
 using NPS.ID.PublicApi.Client.Connection.Enums;
 
@@ -47,6 +48,9 @@ public sealed class ReceivedMessage : IDisposable
             _messageStream.Position = 0;
         }
     }
+
+    /// <summary>The whole message as text (for recording). Does not move the stream position.</summary>
+    public string AsText() => Encoding.UTF8.GetString(_messageStream.ToArray());
 
     public Stream GetStream() => _messageStream;
     

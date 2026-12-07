@@ -5,6 +5,7 @@ using Microsoft.Extensions.Options;
 using NPS.ID.PublicApi.Client.Connection;
 using NPS.ID.PublicApi.Client.Connection.Clients;
 using NPS.ID.PublicApi.Client.Connection.Options;
+using NPS.ID.PublicApi.Client.Recording;
 using NPS.ID.PublicApi.Client.Security;
 using NPS.ID.PublicApi.Client.Security.Options;
 
@@ -27,6 +28,16 @@ public static class SsoClientServiceCollectionExtensions
         services.AddOptions<DemoOptions>()
             .BindConfiguration(DemoOptions.SectionName)
             .ValidateOnStart();
+
+        return services;
+    }
+
+    public static IServiceCollection AddRecording(this IServiceCollection services)
+    {
+        services.AddOptions<RecordingOptions>()
+            .BindConfiguration(RecordingOptions.SectionName)
+            .ValidateOnStart();
+        services.AddSingleton<SessionRecorder>();
 
         return services;
     }

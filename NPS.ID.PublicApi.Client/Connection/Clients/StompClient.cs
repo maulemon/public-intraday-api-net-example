@@ -58,7 +58,7 @@ public class StompClient : IClient
         _logger = logger;
         _loggerFactory = loggerFactory;
         _webSocketConnector = webSocketConnectorFactory
-            .Create(webSocketOptions, credentialsOptions, OnMessageReceivedAsync, OnConnectionEstablishedAsync, OnConnectionClosedAsync, OnStompErrorAsync);
+            .Create(webSocketOptions, credentialsOptions, target, OnMessageReceivedAsync, OnConnectionEstablishedAsync, OnConnectionClosedAsync, OnStompErrorAsync);
         ClientTarget = target;
         ClientId = clientId;
     }

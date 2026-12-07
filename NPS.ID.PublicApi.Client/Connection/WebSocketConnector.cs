@@ -6,10 +6,12 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.Logging;
 using Nordpool.ID.PublicApi.v1.Command;
+using NPS.ID.PublicApi.Client.Connection.Enums;
 using NPS.ID.PublicApi.Client.Connection.Events;
 using NPS.ID.PublicApi.Client.Connection.Exceptions;
 using NPS.ID.PublicApi.Client.Connection.Messages;
 using NPS.ID.PublicApi.Client.Connection.Options;
+using NPS.ID.PublicApi.Client.Recording;
 using NPS.ID.PublicApi.Client.Security;
 using NPS.ID.PublicApi.Client.Security.Options;
 using NPS.ID.PublicApi.Client.Connection.Extensions;
@@ -34,7 +36,14 @@ public class WebSocketConnector : IAsyncDisposable
     private readonly ClientWebSocket _webSocket;
     private readonly WebSocketOptions _webSocketOptions;
     private readonly CredentialsOptions _credentialsOptions;
-    
+    private readonly ConnectionRecorder _recorder;
+
+    // Who ended the connection, for the recording (connection.closed)
+    private string _closeInitiator = "client";
+    private WebSocketCloseStatus? _closeStatus = WebSocketCloseStatus.NormalClosure;
+    private string _closeDescription;
+    private int _closeRecorded;
+
     private readonly Func<Task> _connectionEstablishedCallbackAsync;
     private readonly Func<Task> _connectionClosedCallbackAsync;
     private readonly Func<MessageReceivedEventArgs, CancellationToken, Task> _messageReceivedCallbackAsync;
@@ -47,7 +56,8 @@ public class WebSocketConnector : IAsyncDisposable
     public WebSocketConnector(ILogger<WebSocketConnector> logger,
         ISsoService ssoService,
         WebSocketOptions webSocketOptions,
-        CredentialsOptions credentialsOptions, 
+        CredentialsOptions credentialsOptions,
+        ConnectionRecorder recorder,
         Func<MessageReceivedEventArgs, CancellationToken, Task> messageReceivedCallbackAsync,
         Func<Task> connectionEstablishedCallbackAsync = null,
         Func<Task> connectionClosedCallbackAsync = null,
@@ -58,7 +68,8 @@ public class WebSocketConnector : IAsyncDisposable
 
         _webSocketOptions = webSocketOptions;
         _credentialsOptions = credentialsOptions;
-        
+        _recorder = recorder;
+
         _webSocket = new ClientWebSocket();
         // NOTE: This is not dangerous option if we use JWT
         if (_webSocketOptions.EnablePermessageDeflate)
@@ -78,15 +89,48 @@ public class WebSocketConnector : IAsyncDisposable
     {
         _currentAuthToken = await _ssoService.GetAuthTokenAsync(_credentialsOptions.UserName, _credentialsOptions.Password,
             cancellationToken);
-        
+        RecordToken("connect");
+
         var uri = ConstructUri();
         await _webSocket.ConnectAsync(uri, cancellationToken);
-        
+        _recorder.Ctl("connection.open", new { host = _webSocketOptions.Host, port = _webSocketOptions.SslPort, tls = _webSocketOptions.UseTls });
+        _recorder.StartHeartbeatReport();
+
         _logger.LogDebug("Web socket opened");
 
         _ = Task.Run(() => StartReceivingMessagesAsync(_connectorCancellationTokenSource.Token), cancellationToken);
     }
     
+    /// <summary>Records that a token was obtained (validity only, never the token) and keeps it out of the recording.</summary>
+    private void RecordToken(string reason)
+    {
+        _recorder.AddSecret(_currentAuthToken);
+        var validTo = new DateTimeOffset(_jwtSecurityTokenHandler.ReadToken(_currentAuthToken).ValidTo, TimeSpan.Zero);
+        _recorder.Ctl("sso.token", new
+        {
+            reason,
+            expiresIn = (int)Math.Round((validTo - DateTimeOffset.UtcNow).TotalSeconds),
+            validTo = validTo.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+        });
+    }
+
+    private void RecordClosed()
+    {
+        if (Interlocked.Exchange(ref _closeRecorded, 1) == 1)
+        {
+            return;
+        }
+
+        _recorder.StopHeartbeatReport();
+        _recorder.Ctl("connection.closed", new
+        {
+            initiator = _closeInitiator,
+            code = _closeStatus is null ? (int?)null : (int)_closeStatus.Value,
+            status = _closeStatus?.ToString(),
+            reason = _closeDescription
+        });
+    }
+
     private Uri ConstructUri()
     {
         var sessionId = Guid.NewGuid().ToString("N");
@@ -114,6 +158,7 @@ public class WebSocketConnector : IAsyncDisposable
         }
 
         await _webSocket.SendAsync(message, WebSocketMessageType.Text, true, cancellationToken);
+        _recorder.Out(Encoding.UTF8.GetString(message));
     }
 
     private async Task StartReceivingMessagesAsync(CancellationToken cancellationToken)
@@ -137,6 +182,9 @@ public class WebSocketConnector : IAsyncDisposable
                 if (_webSocket.State == WebSocketState.CloseReceived &&
                     receiveResult.MessageType == WebSocketMessageType.Close)
                 {
+                    _closeInitiator = "server";
+                    _closeStatus = receiveResult.CloseStatus;
+                    _closeDescription = receiveResult.CloseStatusDescription;
                     await CloseConnectionAsync(cancellationToken);
                     break;
                 }
@@ -160,11 +208,16 @@ public class WebSocketConnector : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            _recorder.Ctl("error", new { where = "receive", exception = ex.GetType().Name, message = ex.Message });
+            _closeInitiator = "error";
+            _closeStatus = null;
+            _closeDescription = ex.Message;
             await CloseConnectionAsync(CancellationToken.None);
             _logger.LogWarning(ex, "An error on web socket message receiving");
         }
         finally
         {
+            RecordClosed();
             ArrayPool<byte>.Shared.Return(receiveBuffer);
             message.Dispose();
         }
@@ -175,6 +228,9 @@ public class WebSocketConnector : IAsyncDisposable
         try
         {
             var timestamp = DateTimeOffset.UtcNow;
+
+            // Record every received message (STOMP frames of any command, SockJS o/h/c) before anything filters it
+            _recorder.In(message.AsText());
 
             if (message.IsSockJsStart())
             {
@@ -211,6 +267,7 @@ public class WebSocketConnector : IAsyncDisposable
         }
         catch (Exception e)
         {
+            _recorder.Ctl("error", new { where = "message-callback", exception = e.GetType().Name, message = e.Message });
             _logger.LogWarning(e, "An error on web socket message callback");
         }
     }
@@ -307,6 +364,7 @@ public class WebSocketConnector : IAsyncDisposable
     {
         var previousAuthToken = _currentAuthToken;
         _currentAuthToken = await _ssoService.GetAuthTokenAsync(_credentialsOptions.UserName, _credentialsOptions.Password, cancellationToken);
+        RecordToken("refresh");
 
         var refreshTokenCommand = new TokenRefreshCommand
         {
@@ -352,6 +410,8 @@ public class WebSocketConnector : IAsyncDisposable
 
     private async Task OnWebSocketClosedAsync()
     {
+        RecordClosed();
+
         try
         {
             if (_connectionClosedCallbackAsync is not null)
