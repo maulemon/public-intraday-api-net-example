@@ -55,6 +55,7 @@ var pmd2 = new PmdClient(settings, ssoClient, recorder, conn: "PMD2", logins: lo
 var stomp = new StompPmdClient(settings, new SsoClient(settings, settings.Stomp.SsoUrl), recorder, logins);
 orderGuard = new OrderGuard(settings.Trading.Guard, settings.Trading.Host, trading, pmd, recorder);
 var connections = new Connections(pmd, trading, pmd2, stomp, cts.Token, logins, orderGuard);
+foreach (var c in new WebSocketConnection[] { pmd, trading, pmd2, stomp }) c.Blackhole = settings.Blackhole; // R-44
 
 // R-42: with the order guard on, SIGTERM deactivates our orders before the client stops (otherwise the default applies).
 using var sigterm = orderGuard.Enabled

@@ -605,7 +605,7 @@ public sealed class ControlServer(
                       ctl:    scenario.mark control.request control.started guard.* checks.snapshot (conn ALL)
                               guard.order-allowed guard.order-refused guard.tripped guard.cleanup (order guard, conn ALL)
                               contract.added contract.state-change check.localview check.contract check.cross
-                              client.action connection.held connection.resumed receive.paused receive.resumed session.reuse
+                              client.action connection.held connection.resumed receive.paused receive.resumed session.reuse net.cut ws.drop
                               token.bad-refresh token.refresh-skipped token.expired ws.injected sockjs.open sockjs.close
                               sso.request sso.token sso.error ws.connecting ws.open ws.handshake-failed ws.close-sent
                               ws.close ws.ended ws.error ws.text-frame frame.parse-error reconnect.wait connection.stopped

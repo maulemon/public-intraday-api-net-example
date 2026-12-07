@@ -87,6 +87,12 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     // Session-id reuse (R-41): the next connect uses the current wsSession id once ('conn … session keep').
     private volatile bool _reuseSessionNext;
 
+    // Silent cut of this connection's flow (R-44): the flow 'cut on' was applied to, until 'cut off'.
+    private (string Local, string Remote, string? WsSession)? _cutFlow;
+
+    /// <summary><c>BinaryApi:Blackhole</c> for <c>conn … cut</c> (R-44); null or an empty script = disabled.</summary>
+    public BlackholeSettings? Blackhole { get; set; }
+
     // Sends at least this large get a send.start ctl event first (R-25): the server may react (close) before
     // the send completes and the out frame is recorded.
     private const int LargeSendBytes = 64 * 1024;
@@ -478,6 +484,8 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// silence on|off | silence reconnect on|off — silence check switch (R-33).
     /// resub on|off|now|show — automatic resubscribe after a reconnect (R-31; pmd, pmd2, stomp).
     /// session keep|new|show — reuse the current wsSession id on the next connect, once (R-41; pmd, pmd2, trd).
+    /// cut on|off — drop this connection's TCP flow silently with tools/blackhole.sh (R-44, Linux, Blackhole:Script).
+    /// drop — abandon the socket locally without a close handshake (like abort; with the cut on the server sees nothing).
     /// backoff [max=&lt;ms&gt; attempts=&lt;n&gt; initial=&lt;ms&gt; reset=&lt;ms&gt; jitter=&lt;pct&gt; throttled=&lt;ms&gt; loginonce=&lt;ms&gt;] — show / change the reconnect back-off (R-32).
     /// </summary>
     public async Task<string> ControlAsync(string action, string[] args, CancellationToken ct)
@@ -577,6 +585,20 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             case "session":
                 return SessionControl(args);
 
+            case "cut":
+                return await CutAsync(args, ct);
+
+            case "drop":
+            {
+                var socket = _ws ?? throw new InvalidOperationException("Not connected.");
+                var cut = _cutFlow is { } flow && flow.WsSession == _wsSession;
+                recorder.RecordControl(LogPrefix, "ws.drop", _wsSession,
+                    new { conn = LogPrefix, wsSession = _wsSession, local = _localEndPoint, remote = _remoteEndPoint, cut });
+                _endReason = "drop";
+                socket.Abort();
+                return $"dropped without a close handshake{(cut ? " (flow cut: the server sees nothing)" : "")}; will reconnect after back-off";
+            }
+
             case "backoff":
             {
                 if (args.Length > 0) _backoff.Apply(args);
@@ -587,7 +609,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             }
 
             default:
-                throw new ArgumentException($"Unknown action '{action}'. Use close|abort|hold|resume|refresh|slow|pause|rcvbuf|deflate|backoff|resub|silence|session.");
+                throw new ArgumentException($"Unknown action '{action}'. Use close|abort|hold|resume|refresh|slow|pause|rcvbuf|deflate|backoff|resub|silence|session|cut|drop.");
         }
     }
 
@@ -613,6 +635,89 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             default:
                 throw new ArgumentException("Usage: conn <pmd|trd|pmd2> session keep|new|show");
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Silent cut of one flow (R-44)
+    // -------------------------------------------------------------------------
+
+    private async Task<string> CutAsync(string[] args, CancellationToken ct)
+    {
+        var state = args.FirstOrDefault()?.ToLowerInvariant();
+        if (args.Length != 1 || state is not ("on" or "off"))
+            throw new ArgumentException("Usage: conn <pmd|trd|pmd2|stomp> cut on|off");
+        var script = Blackhole?.Script;
+        if (string.IsNullOrWhiteSpace(script))
+            throw new InvalidOperationException("conn … cut is disabled: set BinaryApi:Blackhole:Script (see AGENTS.md, R-44).");
+
+        string local, remote;
+        string? session;
+        if (state == "on")
+        {
+            if (!IsConnected || _localEndPoint is null || _remoteEndPoint is null) throw new InvalidOperationException("Not connected.");
+            (local, remote, session) = (_localEndPoint, _remoteEndPoint, _wsSession);
+        }
+        else if (_cutFlow is { } flow)
+        {
+            (local, remote, session) = flow;
+        }
+        else
+        {
+            if (_localEndPoint is null || _remoteEndPoint is null) throw new InvalidOperationException("No flow to uncut.");
+            (local, remote, session) = (_localEndPoint, _remoteEndPoint, _wsSession);
+        }
+
+        var (exit, output) = await RunBlackholeAsync(script, state, local, remote, ct);
+        recorder.RecordControl(LogPrefix, "net.cut", session,
+            new { conn = LogPrefix, wsSession = session, local, remote, state, exit, output });
+        if (exit != 0) throw new InvalidOperationException($"blackhole.sh {state} failed (exit {exit}): {output}");
+        _cutFlow = state == "on" ? (local, remote, session) : null;
+        return $"cut {state}: {local} <-> {remote} (wsSession {session}){(Blackhole!.DryRun ? " [dry-run]" : "")}";
+    }
+
+    /// <summary>Runs <c>[sudo -n] blackhole.sh [--dry-run] on|off local remote</c>; returns the exit code and output.</summary>
+    private async Task<(int Exit, string Output)> RunBlackholeAsync(string script, string state, string local, string remote, CancellationToken ct)
+    {
+        var settings = Blackhole!;
+        var psi = new ProcessStartInfo { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+        var scriptArgs = new List<string>();
+        if (settings.DryRun) scriptArgs.Add("--dry-run");
+        scriptArgs.AddRange([state, local, remote]);
+
+        if (settings.Sudo)
+        {
+            psi.FileName = "sudo";
+            psi.ArgumentList.Add("-n");
+            psi.ArgumentList.Add(script);
+        }
+        else if (OperatingSystem.IsWindows())
+        {
+            psi.FileName = "bash"; // offline tests on Windows (Git Bash), dry-run only
+            psi.ArgumentList.Add(script);
+        }
+        else
+        {
+            psi.FileName = script;
+        }
+        foreach (var a in scriptArgs) psi.ArgumentList.Add(a);
+
+        using var process = Process.Start(psi) ?? throw new InvalidOperationException($"Cannot start {psi.FileName}.");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
+        var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try { process.Kill(); } catch (InvalidOperationException) { }
+            return (-1, "timeout after 30 s");
+        }
+        var output = ((await stdout) + (await stderr)).Trim();
+        foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries)) Log("CUT", line.TrimEnd('\r'));
+        return (process.ExitCode, output);
     }
 
     /// <summary><c>ip:port</c>; an IPv4-mapped IPv6 address is written as IPv4.</summary>
