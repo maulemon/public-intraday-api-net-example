@@ -223,7 +223,7 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
 
     private async Task ConnAsync(string[] args, CancellationToken ct)
     {
-        const string usage = $"Usage: conn <{Connections.Names}> <close|abort|hold|resume|refresh [bad|skip|same|burst <n> <ms> [same]]|slow <ms>|pause <s>|rcvbuf <bytes>|deflate on|off|backoff [k=v …]|resub on|off|now|show|silence [reconnect] on|off|session keep|new|show|cut on|off|drop> " +
+        const string usage = $"Usage: conn <{Connections.Names}> <close|abort|hold|resume|refresh [bad|skip|same|burst <n> <ms> [same]]|slow <ms>|pause <s>|rcvbuf <bytes>|deflate on|off|backoff [k=v …]|resub on|off|now|show|silence [reconnect] on|off|session keep|new|show|abortexisting on|off|once|show|cut on|off|drop> " +
                              "(pmd2 and stomp also: open|stop)";
         if (args.Length < 2) throw new CommandException(usage);
         var target = connections.Find(args[0]) ?? throw new CommandException(usage);
@@ -498,6 +498,9 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
               conn <c> session keep|new|show
                                      Reuse the current session id on the next connect, once (pmd, pmd2, trd); show
                                      prints the id, the next-connect mode and the socket endpoints
+              conn <c> abortexisting on|off|once|show
+                                     abortExisting=true in the URL (pmd, pmd2, trd): on = every reconnect (overrides
+                                     Pmd:/Trading:AbortExisting), once = the next connect only (session.abort-existing)
               conn <c> cut on|off    Silently drop this connection's TCP flow (tools/blackhole.sh via sudo, Linux;
                                      needs Blackhole:Script). 'off' removes the cut of the flow 'on' was applied to
               conn <c> drop          Abandon the socket without a close handshake (like abort); reconnects on a new flow

@@ -87,6 +87,14 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     // Session-id reuse (R-41): the next connect uses the current wsSession id once ('conn … session keep').
     private volatile bool _reuseSessionNext;
 
+    // abortExisting (R-54): 'conn … abortexisting on|off' overrides the configured default (null = the setting);
+    // 'once' adds it to the next connect only.
+    private bool? _abortExistingMode;
+    private volatile bool _abortExistingOnce;
+
+    // Session error code of this attempt with its own back-off rule (R-54), e.g. "disconnected-by-other-session".
+    private string? _lastServerRule;
+
     // Silent cut of this connection's flow (R-44): the flow 'cut on' was applied to, until 'cut off'.
     private (string Local, string Remote, string? WsSession)? _cutFlow;
 
@@ -147,6 +155,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
                 backoff = BackoffStatus(),
                 silence = SilenceStatus(),
                 sessionReuseNext = SupportsSessionReuse ? _reuseSessionNext : (bool?)null,
+                abortExisting = SupportsAbortExisting ? new { reconnects = _abortExistingMode ?? DefaultAbortExisting, overridden = _abortExistingMode is not null, once = _abortExistingOnce } : null,
                 autoResubscribe = SupportsResubscribe ? AutoResubscribe : (bool?)null,
                 desiredSubscriptions = SupportsResubscribe ? DesiredItems() : null,
             };
@@ -196,6 +205,21 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
 
     /// <summary>True when the session id in the URL can be reused on the next connect (<c>conn … session keep</c>, R-41): PMD, PMD2, TRD.</summary>
     protected virtual bool SupportsSessionReuse => true;
+
+    /// <summary>True when the URL can carry <c>abortExisting=true</c> (R-54): PMD, PMD2, TRD.</summary>
+    protected virtual bool SupportsAbortExisting => false;
+
+    /// <summary>The configured abortExisting for reconnects (<c>Pmd:AbortExisting</c>, <c>Trading:AbortExisting</c>).</summary>
+    protected virtual bool DefaultAbortExisting => false;
+
+    /// <summary>True when the URL being built (<see cref="BuildUri"/>) must carry <c>abortExisting=true</c> (R-54).</summary>
+    protected bool AbortExistingNow { get; private set; }
+
+    /// <summary>Appends <c>abortExisting=true</c> to a URL with <c>?</c> or <c>&amp;</c> as needed.</summary>
+    protected static string WithAbortExisting(string url) => url + (url.Contains('?') ? "&" : "?") + "abortExisting=true";
+
+    /// <summary>Remembers a session error code with its own back-off rule for this attempt (R-54).</summary>
+    protected void NoteServerRule(string rule) => _lastServerRule = rule;
 
     /// <summary>True when an HTTP 101 upgrade counts as a login (PMD, PMD2, TRD); STOMP counts its CONNECT frame instead (R-32).</summary>
     protected virtual bool CountsLoginOnUpgrade => true;
@@ -276,6 +300,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
 
             _endReason = null;
             _lastServerText = null;
+            _lastServerRule = null;
             _lastCloseStatus = null;
             _lastCloseDescription = null;
             _lastConnectedFor = TimeSpan.Zero;
@@ -342,7 +367,12 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
 
         string? rule = null;
         var text = _lastServerText;
-        if (text is not null)
+        if (_lastServerRule is not null)
+        {
+            // Disconnected by another session / by the operator (R-54): the normal delay, not the login-once minimum.
+            rule = _lastServerRule;
+        }
+        else if (text is not null)
         {
             if (text.Contains(BackoffOptions.ThrottledText, StringComparison.OrdinalIgnoreCase) && o.ThrottledDelayMs > 0)
             {
@@ -585,6 +615,9 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             case "session":
                 return SessionControl(args);
 
+            case "abortexisting":
+                return AbortExistingControl(args);
+
             case "cut":
                 return await CutAsync(args, ct);
 
@@ -609,7 +642,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             }
 
             default:
-                throw new ArgumentException($"Unknown action '{action}'. Use close|abort|hold|resume|refresh|slow|pause|rcvbuf|deflate|backoff|resub|silence|session|cut|drop.");
+                throw new ArgumentException($"Unknown action '{action}'. Use close|abort|hold|resume|refresh|slow|pause|rcvbuf|deflate|backoff|resub|silence|session|abortexisting|cut|drop.");
         }
     }
 
@@ -635,6 +668,49 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             default:
                 throw new ArgumentException("Usage: conn <pmd|trd|pmd2> session keep|new|show");
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // abortExisting (R-54)
+    // -------------------------------------------------------------------------
+
+    /// <summary>on|off: abortExisting=true on reconnects (overrides the setting); once: on the next connect only; show.</summary>
+    private string AbortExistingControl(string[] args)
+    {
+        if (!SupportsAbortExisting)
+            throw new ArgumentException($"abortexisting is not supported on {LogPrefix.ToLowerInvariant()} (pmd, pmd2 and trd only).");
+        switch (args.FirstOrDefault()?.ToLowerInvariant())
+        {
+            case "on":
+                _abortExistingMode = true;
+                return "abortExisting=true on every reconnect";
+            case "off":
+                _abortExistingMode = false;
+                _abortExistingOnce = false;
+                return "abortExisting off";
+            case "once":
+                _abortExistingOnce = true;
+                return "abortExisting=true on the next connect only (reconnect or not)";
+            case "show":
+                return $"abortExisting on reconnects: {(_abortExistingMode ?? DefaultAbortExisting ? "on" : "off")}" +
+                       $"{(_abortExistingMode is null ? " (setting)" : "")}; next connect only: {(_abortExistingOnce ? "yes" : "no")}";
+            default:
+                throw new ArgumentException("Usage: conn <pmd|trd|pmd2> abortexisting on|off|once|show");
+        }
+    }
+
+    /// <summary>Whether this connect carries abortExisting=true, and why ("once" | "on" | "setting"); consumes "once".</summary>
+    private (bool On, string? Mode) ResolveAbortExisting(bool isReconnect)
+    {
+        if (!SupportsAbortExisting) return (false, null);
+        if (_abortExistingOnce)
+        {
+            _abortExistingOnce = false;
+            return (true, "once");
+        }
+        if (!isReconnect || !(_abortExistingMode ?? DefaultAbortExisting)) return (false, null);
+        var mode = _abortExistingMode is null ? "setting" : "on";
+        return (true, mode);
     }
 
     // -------------------------------------------------------------------------
@@ -1200,6 +1276,13 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             recorder.RecordControl(LogPrefix, "session.reuse", sessionId, new { conn = LogPrefix, wsSession = sessionId });
         }
         var isReconnect = _attempt > 0;
+        var (abortExisting, abortMode) = ResolveAbortExisting(isReconnect);
+        AbortExistingNow = abortExisting;
+        if (abortExisting)
+        {
+            Log("SESSION", $"abortExisting=true on this connect ({abortMode})");
+            recorder.RecordControl(LogPrefix, "session.abort-existing", sessionId, new { conn = LogPrefix, wsSession = sessionId, mode = abortMode });
+        }
         var uri = BuildUri(sessionId, isReconnect);
         _attempt++;
         _wsSession = sessionId;

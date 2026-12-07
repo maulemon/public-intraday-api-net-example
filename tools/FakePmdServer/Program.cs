@@ -14,6 +14,7 @@ var expiresIn = 3600;
 var ghostSeconds = 0;
 var ghostSameSessionReleases = false;
 var otherUserOer = false;
+var abortExisting = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 for (var i = 0; i < args.Length; i++)
 {
     switch (args[i])
@@ -24,12 +25,16 @@ for (var i = 0; i < args.Length; i++)
         case "--ghost-seconds" when i + 1 < args.Length: ghostSeconds = int.Parse(args[++i]); break;
         case "--ghost-same-session-releases": ghostSameSessionReleases = true; break;
         case "--other-user-oer": otherUserOer = true; break;
+        case "--abort-existing" when i + 1 < args.Length:
+            foreach (var e in args[++i].Split(',', StringSplitOptions.RemoveEmptyEntries)) abortExisting.Add(e.Trim().ToUpperInvariant());
+            break;
     }
 }
 
 var state = new FakeState(heartbeatMs, expiresIn)
 {
     GhostSeconds = ghostSeconds, GhostSameSessionReleases = ghostSameSessionReleases, OtherUserOer = otherUserOer,
+    AbortExistingEndpoints = abortExisting,
 };
 var builder = WebApplication.CreateSlimBuilder();
 builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
@@ -54,7 +59,8 @@ app.Map("/trd/api/v2/{sessionId}", ctx => state.HandleWebSocketAsync(ctx, tradin
 app.MapMethods("/ctl/{*command}", ["GET", "POST"], (string command) => state.Control(command));
 
 Console.WriteLine($"FakePmdServer on http://127.0.0.1:{port}  heartbeat={heartbeatMs} ms  expires_in={expiresIn} s" +
-                  $"  ghost={ghostSeconds} s{(ghostSameSessionReleases ? " (same sessionId releases)" : "")}{(otherUserOer ? "  other-user-oer" : "")}");
+                  $"  ghost={ghostSeconds} s{(ghostSameSessionReleases ? " (same sessionId releases)" : "")}{(otherUserOer ? "  other-user-oer" : "")}" +
+                  $"{(abortExisting.Count > 0 ? $"  abort-existing={string.Join(',', abortExisting)}" : "")}");
 Console.WriteLine($"  PMD   ws://127.0.0.1:{port}/api/v2/{{0}}      TRD ws://127.0.0.1:{port}/trd/api/v2/{{0}}");
 Console.WriteLine($"  SSO   http://127.0.0.1:{port}/connect/token   control: POST /ctl/<command>  (see README.md)");
 await app.RunAsync();
@@ -72,6 +78,12 @@ internal sealed class FakeState(int heartbeatMs, int expiresIn)
 
     /// <summary>A login with the ghost's own sessionId is accepted and ends the ghost.</summary>
     public volatile bool GhostSameSessionReleases;
+
+    /// <summary>
+    /// Endpoints ("PMD", "TRD") that honour <c>?abortExisting=true</c> (R-54): such a login ends a ghost or a live session
+    /// of the user on that endpoint and is accepted. Elsewhere the parameter is ignored.
+    /// </summary>
+    public HashSet<string> AbortExistingEndpoints { get; init; } = [];
 
     /// <summary>After the first order entry of a TRD session, also report an order of another user (cleanup ownership test).</summary>
     public volatile bool OtherUserOer;
@@ -156,6 +168,14 @@ internal sealed class FakeState(int heartbeatMs, int expiresIn)
                 if (GhostSeconds == 0) lock (_ghostLock) _ghosts.Clear();
                 return Results.Text($"ghost {GhostSeconds} s");
             case "ghost-same-session": GhostSameSessionReleases = on ?? throw Usage("ghost-same-session/on|off"); return Results.Text($"ghost-same-session {GhostSameSessionReleases}");
+            case "abort-existing":
+                lock (AbortExistingEndpoints)
+                {
+                    AbortExistingEndpoints.Clear();
+                    foreach (var e in (arg ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+                        if (e.ToUpperInvariant() is "PMD" or "TRD") AbortExistingEndpoints.Add(e.ToUpperInvariant());
+                    return Results.Text($"abort-existing {(AbortExistingEndpoints.Count == 0 ? "none" : string.Join(',', AbortExistingEndpoints))}");
+                }
             case "other-oer":
                 var pushed = PushOtherUserOrder(null);
                 return Results.Text($"other-user order {pushed}");
@@ -190,14 +210,14 @@ internal sealed class FakeState(int heartbeatMs, int expiresIn)
                         orderId = o.OrderId, userId = o.UserId, clientOrderId = o.ClientOrderId, state = o.State.ToString(),
                         side = o.Side.ToString(), price = o.UnitPrice, qty = o.Quantity, revision = o.RevisionNo,
                     }),
-                    modes = new { Reject, Throttle, Mute, Deltas, heartbeatMs = HeartbeatMs, expiresIn = ExpiresIn, OtherUserOer },
+                    modes = new { Reject, Throttle, Mute, Deltas, heartbeatMs = HeartbeatMs, expiresIn = ExpiresIn, OtherUserOer, abortExisting = AbortExistingEndpoints.ToArray() },
                 });
             case "log":
                 var count = int.TryParse(arg, out var c) ? c : 200;
                 return Results.Text(string.Join('\n', _log.TakeLast(count)));
             default:
                 return Results.Text("commands: close abort reject/on|off throttle/on|off mute/on|off deltas/on|off heartbeat/<ms> expires/<s> " +
-                                    "ghost/<s> ghost-same-session/on|off other-oer trade/<orderId> reset stats log[/<n>]", statusCode: 404);
+                                    "ghost/<s> ghost-same-session/on|off abort-existing/<pmd,trd|none> other-oer trade/<orderId> reset stats log[/<n>]", statusCode: 404);
         }
     }
 
@@ -246,6 +266,26 @@ internal sealed class FakeState(int heartbeatMs, int expiresIn)
         }
     }
 
+    /// <summary>
+    /// abortExisting=true on an endpoint that honours it (R-54): the ghost is released, and every other open session of
+    /// the user on that endpoint gets an error (TRD: DISCONNECTED_BY_OTHER_SESSION) and is closed.
+    /// </summary>
+    private void AbortExisting(Session session, string key)
+    {
+        lock (_ghostLock)
+        {
+            if (_ghosts.Remove(session.Endpoint, out var ghost))
+                Log($"[{Short(ghost.SessionId)}] ghost released ({session.Endpoint}, abortExisting by {session.Id}, after {(DateTime.UtcNow - ghost.Since).TotalSeconds:0.0} s)");
+            foreach (var (k, open) in _sessions)
+            {
+                if (k == key || open.Endpoint != session.Endpoint || !open.CountsAsLoggedIn) continue;
+                Log($"[{open.Id}] disconnected by other session {session.Id} (abortExisting)");
+                open.KickedByOtherSession();
+            }
+        }
+        Log($"[{session.Id}] abortExisting=true honoured ({session.Endpoint})");
+    }
+
     /// <summary>A connection ended: one without a close handshake (and not ended by the server) leaves a ghost.</summary>
     private void SessionEnded(Session session)
     {
@@ -279,7 +319,19 @@ internal sealed class FakeState(int heartbeatMs, int expiresIn)
         var remote = $"{ctx.Connection.RemoteIpAddress}:{ctx.Connection.RemotePort}";
         Log($"[{session.Id}] upgrade ({session.Endpoint}) from {remote} token ...{auth[^8..]}");
 
-        var refusal = CheckLogin(session.Endpoint, sessionId, key);
+        session.AbortExistingRequested = string.Equals(ctx.Request.Query["abortExisting"], "true", StringComparison.OrdinalIgnoreCase);
+        string? refusal;
+        if (session.AbortExistingRequested && AbortExistingEndpoints.Contains(session.Endpoint))
+        {
+            session.AbortExistingHonoured = true;
+            AbortExisting(session, key);
+            refusal = null;
+        }
+        else
+        {
+            if (session.AbortExistingRequested) Log($"[{session.Id}] abortExisting=true ignored ({session.Endpoint} not in --abort-existing)");
+            refusal = CheckLogin(session.Endpoint, sessionId, key);
+        }
         if (refusal is not null)
         {
             session.Refused = true;
@@ -495,6 +547,10 @@ internal sealed class FakeState(int heartbeatMs, int expiresIn)
         /// <summary>Refused at login (ghost mode, reject or throttle).</summary>
         public bool Refused { get; set; }
 
+        /// <summary>The login URL carried abortExisting=true / the endpoint honoured it (R-54).</summary>
+        public bool AbortExistingRequested { get; set; }
+        public bool AbortExistingHonoured { get; set; }
+
         /// <summary>Ended with a close handshake, or by the server (close/abort): leaves no ghost.</summary>
         public bool Clean { get; private set; }
 
@@ -510,6 +566,25 @@ internal sealed class FakeState(int heartbeatMs, int expiresIn)
             {
                 Clean = true;
                 try { await Send([], (WebSocketCloseStatus)status, text); }
+                catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException) { /* already gone */ }
+            });
+
+        /// <summary>Another login with abortExisting=true took over (R-54): error frame, then close. Leaves no ghost.</summary>
+        public void KickedByOtherSession() =>
+            _ = Task.Run(async () =>
+            {
+                Clean = true;
+                const string text = "Session disconnected by other session (abortExisting)";
+                try
+                {
+                    await Send(Trading
+                        ? new Trd.ServerFrame
+                        {
+                            Error = new Trd.ErrorPayload { Message = text, Code = Trd.SessionErrorCode.DisconnectedByOtherSession, IsFatal = true },
+                        }.ToByteArray()
+                        : new ServerFrame { Error = new ErrorPayload { Message = text } }.ToByteArray());
+                    await Send([], WebSocketCloseStatus.NormalClosure, text);
+                }
                 catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException) { /* already gone */ }
             });
 
@@ -562,8 +637,10 @@ internal sealed class FakeState(int heartbeatMs, int expiresIn)
             }
 
             var interval = s.HeartbeatMs;
+            var connected = new Trd.ConnectedPayload { HeartbeatIntervalMs = interval };
+            if (AbortExistingRequested) connected.AbortExisting = AbortExistingHonoured; // echoed only when asked for
             await Send(Trading
-                ? new Trd.ServerFrame { Connected = new Trd.ConnectedPayload { HeartbeatIntervalMs = interval } }.ToByteArray()
+                ? new Trd.ServerFrame { Connected = connected }.ToByteArray()
                 : new ServerFrame { Connected = new ConnectedPayload { HeartbeatIntervalMs = interval } }.ToByteArray());
             s.Log($"[{Id}] connected sent (heartbeat {interval} ms)");
 

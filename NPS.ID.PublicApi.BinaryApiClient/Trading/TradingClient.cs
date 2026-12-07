@@ -41,11 +41,16 @@ public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClien
         var query = new List<string>();
 
         if (settings.Trading.AutoHibe) query.Add("autoHibe=true");
-        // abortExisting is a recovery aid for unclean disconnects — only used when reconnecting.
-        if (settings.Trading.AbortExisting && isReconnect) query.Add("abortExisting=true");
+        // abortExisting is a recovery aid for unclean disconnects: Trading:AbortExisting on reconnects only, or
+        // 'conn trd abortexisting on|once' (R-54; resolved by the base class).
+        if (AbortExistingNow) query.Add("abortExisting=true");
 
         return new Uri(query.Count == 0 ? url : $"{url}?{string.Join("&", query)}");
     }
+
+    protected override bool SupportsAbortExisting => true;
+
+    protected override bool DefaultAbortExisting => settings.Trading.AbortExisting;
 
     protected override IMessage BuildTokenRefreshFrame(string token) =>
         new ClientFrame { RequestId = NewRequestId(), TokenRefresh = new TokenRefresh { Token = token } };
@@ -98,6 +103,16 @@ public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClien
                 // and the receive loop exits, triggering the reconnect loop.
                 TradingPrinters.PrintError(requestId, serverFrame.Error);
                 if (serverFrame.Error.HasMessage) NoteServerText(serverFrame.Error.Message);
+                // R-54: another session (abortExisting) or the operator ended this one: reconnect at the normal delay,
+                // not at the login-once minimum (textRule in reconnect.wait).
+                if (serverFrame.Error.HasCode)
+                {
+                    switch (serverFrame.Error.Code)
+                    {
+                        case SessionErrorCode.DisconnectedByOtherSession: NoteServerRule("disconnected-by-other-session"); break;
+                        case SessionErrorCode.DisconnectedByOperator: NoteServerRule("disconnected-by-operator"); break;
+                    }
+                }
                 break;
 
             case ServerFrame.PayloadOneofCase.TradingAck:

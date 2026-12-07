@@ -46,8 +46,16 @@ public sealed class PmdClient(BinaryApiSettings settings, SsoClient ssoClient, F
     // Connection hooks
     // -------------------------------------------------------------------------
 
-    protected override Uri BuildUri(string sessionId, bool isReconnect) =>
-        new(string.Format(settings.Pmd.Host, sessionId));
+    protected override Uri BuildUri(string sessionId, bool isReconnect)
+    {
+        var url = string.Format(settings.Pmd.Host, sessionId);
+        // R-54: Pmd:AbortExisting on reconnects, or 'conn pmd abortexisting on|once' (not documented for BPMD).
+        return new Uri(AbortExistingNow ? WithAbortExisting(url) : url);
+    }
+
+    protected override bool SupportsAbortExisting => true;
+
+    protected override bool DefaultAbortExisting => settings.Pmd.AbortExisting;
 
     protected override IMessage BuildTokenRefreshFrame(string token) =>
         new ClientFrame { TokenRefresh = new TokenRefresh { Token = token } };

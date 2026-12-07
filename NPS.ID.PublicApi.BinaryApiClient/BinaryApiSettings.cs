@@ -215,6 +215,12 @@ public class PmdSettings
 
     /// <summary>Offer permessage-deflate on PMD and PMD2 (spec recommendation). Runtime: <c>conn &lt;c&gt; deflate on|off</c>.</summary>
     public bool Deflate { get; set; } = true;
+
+    /// <summary>
+    /// Appends <c>abortExisting=true</c> to PMD (and PMD2) reconnect URLs, like <c>Trading:AbortExisting</c> (R-54).
+    /// Not documented by Nord Pool for BPMD. Default false. Runtime: <c>conn &lt;c&gt; abortexisting on|off|once</c>.
+    /// </summary>
+    public bool AbortExisting { get; set; }
 }
 
 public class TradingSettings
