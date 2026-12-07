@@ -42,6 +42,14 @@ public static class StompMessageFactory
         });
     }
 
+    public static StompFrame DisconnectFrame(string receiptId)
+    {
+        return CreateFrame(Commands.Client.Disconnect, new Dictionary<string, string>
+        {
+            { Headers.Client.Receipt, receiptId }
+        });
+    }
+
     private static StompFrame CreateFrame(string command, Dictionary<string, string> headers, string payload = null)
     {
         var frame = new StompFrame(true) { Command = command };

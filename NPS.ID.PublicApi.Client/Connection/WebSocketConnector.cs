@@ -43,6 +43,13 @@ public class WebSocketConnector : IAsyncDisposable
     private WebSocketCloseStatus? _closeStatus = WebSocketCloseStatus.NormalClosure;
     private string _closeDescription;
     private int _closeRecorded;
+    private volatile bool _stopRequested;
+    private volatile string _pendingReceiptId;
+    private volatile TaskCompletionSource<bool> _pendingReceipt;
+    private static readonly TimeSpan DisconnectTimeout = TimeSpan.FromSeconds(2);
+
+    /// <summary>Whether the RECEIPT for our DISCONNECT arrived (null: no DISCONNECT sent).</summary>
+    public bool? DisconnectReceiptReceived { get; private set; }
 
     private readonly Func<Task> _connectionEstablishedCallbackAsync;
     private readonly Func<Task> _connectionClosedCallbackAsync;
@@ -182,7 +189,7 @@ public class WebSocketConnector : IAsyncDisposable
                 if (_webSocket.State == WebSocketState.CloseReceived &&
                     receiveResult.MessageType == WebSocketMessageType.Close)
                 {
-                    _closeInitiator = "server";
+                    _closeInitiator = _stopRequested ? "client" : "server";
                     _closeStatus = receiveResult.CloseStatus;
                     _closeDescription = receiveResult.CloseStatusDescription;
                     await CloseConnectionAsync(cancellationToken);
@@ -250,6 +257,17 @@ public class WebSocketConnector : IAsyncDisposable
                 return;
             }
 
+            if (message.IsReceiptCommand())
+            {
+                var receiptId = message.ConvertToStompFrame().Properties.TryGetValue(Headers.Server.ReceiptId, out var id) ? id : null;
+                if (receiptId is not null && receiptId == _pendingReceiptId)
+                {
+                    _pendingReceipt?.TrySetResult(true);
+                }
+
+                return;
+            }
+
             if (message.IsDisconnectCode())
             {
                 return;
@@ -298,8 +316,8 @@ public class WebSocketConnector : IAsyncDisposable
         switch (_webSocket.State)
         {
             case WebSocketState.Open:
-                await SendDisconnectAsync(cancellationToken);
-                await _webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, string.Empty, cancellationToken);
+                _stopRequested = true;
+                await CloseOpenWebSocketAsync(cancellationToken);
                 break;
             case WebSocketState.CloseReceived:
                 _logger.LogInformation("Closing WebSocket due to `CloseReceived` state");
@@ -313,6 +331,52 @@ public class WebSocketConnector : IAsyncDisposable
         await _connectorCancellationTokenSource.CancelAsync();
 
         await OnWebSocketClosedAsync();
+    }
+
+    /// <summary>
+    /// Ends an open session: a STOMP DISCONNECT with a receipt header, up to 2 s for the RECEIPT, then the WebSocket close (1000).
+    /// Without a RECEIPT the legacy SockJS "1000" text is sent as before.
+    /// </summary>
+    private async Task CloseOpenWebSocketAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            DisconnectReceiptReceived = await SendStompDisconnectAsync(cancellationToken);
+            if (_webSocket.State == WebSocketState.Open && DisconnectReceiptReceived != true)
+            {
+                await SendDisconnectAsync(cancellationToken);
+            }
+
+            using var closeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            closeTimeout.CancelAfter(DisconnectTimeout);
+
+            if (_webSocket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+            {
+                await _webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, string.Empty, closeTimeout.Token);
+            }
+        }
+        catch (Exception e) when (e is OperationCanceledException or WebSocketException or InvalidOperationException)
+        {
+            _recorder.Ctl("error", new { where = "close", exception = e.GetType().Name, message = e.Message });
+            _logger.LogWarning(e, "WebSocket did not close cleanly, aborting");
+            _webSocket.Abort();
+        }
+    }
+
+    private async Task<bool> SendStompDisconnectAsync(CancellationToken cancellationToken)
+    {
+        var receiptId = $"disconnect-{Guid.NewGuid():N}";
+        var receipt = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pendingReceiptId = receiptId;
+        _pendingReceipt = receipt;
+
+        _logger.LogDebug("Sending STOMP DISCONNECT with receipt {ReceiptId}", receiptId);
+        await this.SendStompFrameAsync(StompMessageFactory.DisconnectFrame(receiptId), cancellationToken);
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var completed = await Task.WhenAny(receipt.Task, Task.Delay(DisconnectTimeout, timeout.Token));
+        await timeout.CancelAsync();
+        return completed == receipt.Task;
     }
 
     private Task SendDisconnectAsync(CancellationToken cancellationToken)

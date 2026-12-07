@@ -29,6 +29,11 @@ public class ApplicationWorker
     private readonly EndpointsOptions _endpointsOptions;
     private readonly SessionRecorder _recorder;
 
+    private IClient _marketDataClient;
+    private IClient _tradingClient;
+    private readonly object _stopLock = new();
+    private Task _stopTask;
+
     private readonly JsonSerializerOptions _settings = new()
     {
         Converters =
@@ -66,12 +71,17 @@ public class ApplicationWorker
         _clientFactory = clientFactory;
         _subscribeRequestBuilder = SubscribeRequestBuilder.CreateBuilder(credentialsOptions.Value.UserName, Version);
 
+        // Ctrl+C: disconnect cleanly first (STOMP DISCONNECT with receipt), only then cancel and exit
         Console.CancelKeyPress += (_, eArgs) =>
         {
-            _cancellationTokenSource.Cancel();
             eArgs.Cancel = true;
+            StopBlocking();
+            _cancellationTokenSource.Cancel();
             Environment.Exit(0);
         };
+
+        // Process termination (SIGTERM, console close, Environment.Exit): same clean disconnect, once
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => StopBlocking();
     }
 
     public async Task RunAsync()
@@ -92,23 +102,15 @@ public class ApplicationWorker
 
         StartRecording(useMarketData, useTrading, tradingSubscriptions);
 
-        var marketDataClient = useMarketData
+        _marketDataClient = useMarketData
             ? await _clientFactory.CreateAsync(WebSocketClientTarget.MARKET_DATA, _clientId, _cancellationTokenSource.Token)
             : null;
-        var tradingClient = useTrading
+        _tradingClient = useTrading
             ? await _clientFactory.CreateAsync(WebSocketClientTarget.TRADING, _clientId, _cancellationTokenSource.Token)
             : null;
 
-        // Set clients disconnection behaviour while closing app with CTRL + C keys
-        _cancellationTokenSource.Token
-            .Register(() =>
-            {
-                var disconnectionTasks = new[] { marketDataClient, tradingClient }
-                    .Where(client => client is not null)
-                    .Select(client => client!.DisconnectAsync(CancellationToken.None))
-                    .ToArray();
-                Task.WaitAll(disconnectionTasks);
-            });
+        var marketDataClient = _marketDataClient;
+        var tradingClient = _tradingClient;
 
         // Delivery areas
         if (marketDataClient is not null)
@@ -203,6 +205,49 @@ public class ApplicationWorker
         }
 
         _cancellationTokenSource.Token.WaitHandle.WaitOne();
+    }
+
+    /// <summary>
+    /// Disconnects every open connection once (STOMP DISCONNECT with receipt, up to 2 s each, then WebSocket close).
+    /// Further calls return the same task. Records client.stopping and client.stopped.
+    /// </summary>
+    private Task StopAsync()
+    {
+        lock (_stopLock)
+        {
+            return _stopTask ??= StopCoreAsync();
+        }
+    }
+
+    // CancelKeyPress and ProcessExit handlers are synchronous: they must wait for the disconnect to finish.
+#pragma warning disable VSTHRD002
+    private void StopBlocking() => StopAsync().GetAwaiter().GetResult();
+#pragma warning restore VSTHRD002
+
+    private async Task StopCoreAsync()
+    {
+        var clients = new[] { _marketDataClient, _tradingClient }.Where(client => client is not null).ToList();
+        _recorder.CtlAll("client.stopping", new { connections = clients.Select(c => c.ClientTarget.ToString()).ToArray() });
+
+        var disconnections = clients.Select(async client =>
+        {
+            try
+            {
+                await client.DisconnectAsync(CancellationToken.None);
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning(e, "[{ClientTarget}] Disconnect failed", client.ClientTarget);
+            }
+        }).ToArray();
+        await Task.WhenAny(Task.WhenAll(disconnections), Task.Delay(TimeSpan.FromSeconds(6)));
+
+        _recorder.CtlAll("client.stopped", new
+        {
+            receipts = clients.ToDictionary(c => c.ClientTarget.ToString(), c => c.DisconnectReceiptReceived)
+        });
+        _logger.LogInformation("Client stopped. DISCONNECT receipts: {Receipts}",
+            string.Join(", ", clients.Select(c => $"{c.ClientTarget}={c.DisconnectReceiptReceived?.ToString() ?? "n/a"}")));
     }
 
     private static readonly string[] MarketDataSubscriptions =

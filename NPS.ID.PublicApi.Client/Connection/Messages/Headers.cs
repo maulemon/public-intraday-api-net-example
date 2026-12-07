@@ -12,6 +12,7 @@ public static class Headers
         public const string AuthorizationToken = "X-AUTH-TOKEN";
         public const string AcceptVersion = "accept-version";
         public const string SubscriptionId = "id";
+        public const string Receipt = "receipt";
     }
     
     public static class Server
@@ -22,5 +23,6 @@ public static class Headers
         public const string Subscription = "subscription";
         public const string SequenceNumber = "x-nps-sequenceNo";
         public const string SentAt = "x-nps-sent-at";
+        public const string ReceiptId = "receipt-id";
     }
 }

@@ -34,6 +34,8 @@ public class StompClient : IClient
     private readonly Dictionary<string, Subscription> _subscriptions = new();
     public WebSocketClientTarget ClientTarget { get; }
     public string ClientId { get; }
+
+    public bool? DisconnectReceiptReceived => _webSocketConnector.DisconnectReceiptReceived;
     
     private readonly JsonSerializerOptions _settings = new()
     {

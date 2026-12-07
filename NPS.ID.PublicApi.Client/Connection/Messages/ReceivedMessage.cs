@@ -29,10 +29,16 @@ public sealed class ReceivedMessage : IDisposable
     public bool IsConnectedCommand() => Is(WebSocketMessages.ConnectedPrefix, compareLength: false);
     public bool IsMessageCommand() => Is(WebSocketMessages.MessagePrefix, compareLength: false);
     public bool IsError() => Is(WebSocketMessages.ErrorPrefix, compareLength: false);
+    public bool IsReceiptCommand() => Is(WebSocketMessages.ReceiptPrefix, compareLength: false);
 
     private bool Is(byte[] other, bool compareLength = true)
     {
         if (compareLength && other.Length != _messageStream.Length)
+        {
+            return false;
+        }
+
+        if (_messageStream.Length < other.Length)
         {
             return false;
         }

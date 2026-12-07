@@ -99,6 +99,15 @@ public sealed class SessionRecorder : IDisposable
         }
     }
 
+    /// <summary>Writes a lifecycle event to every connection file (process-level events such as client.stopping).</summary>
+    public void CtlAll(string type, object data = null)
+    {
+        foreach (var connection in _connections.Values)
+        {
+            connection.Ctl(type, data);
+        }
+    }
+
     internal bool Active => _options.Enabled && _directory is not null;
     internal string FilePath(string name) => Path.Combine(_directory, name);
     internal long NextSeq() => Interlocked.Increment(ref _seq);

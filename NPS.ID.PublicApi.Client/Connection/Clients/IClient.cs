@@ -18,4 +18,7 @@ public interface IClient
     Task UnsubscribeAsync(string subscriptionId, CancellationToken cancellationToken);
 
     Task DisconnectAsync(CancellationToken cancellationToken);
+
+    /// <summary>Whether the RECEIPT for the STOMP DISCONNECT arrived (null: no DISCONNECT was sent).</summary>
+    bool? DisconnectReceiptReceived { get; }
 }
