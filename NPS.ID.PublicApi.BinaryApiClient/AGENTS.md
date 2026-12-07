@@ -52,8 +52,8 @@ Steps 2–6 can also be written once as a scenario script and run with `bapi.sh 
 - **Report facts with evidence:** the `seq` numbers, `wsSession` and timestamps behind each claim.
 
 **MUST NOT**
-- **No trading commands** (`order`, `modify`, `deac`, `badorder`, `badmodify`) unless the user explicitly asked. They place **real orders** on the configured environment.
-- **No disruptive commands** unless the scenario the user asked for needs them: `conn … slow`, `conn … pause`, `conn … abort`, `conn … refresh bad|skip`, `send`, `conn pmd2 open`. They can make the server close the session, and a second session with the same user may affect the first.
+- **No trading commands** (`order`, `modify`, `deac`, `badorder`, `badmodify`, `trading cleanup|trip`) unless the user explicitly asked. They place **real orders** on the configured environment.
+- **No disruptive commands** unless the scenario the user asked for needs them: `conn … slow`, `conn … pause`, `conn … abort`, `conn … refresh bad|skip`, `conn … cut`, `conn … drop`, `conn … session keep`, `send`, `conn pmd2 open`. They can make the server close the session, and a second session with the same user may affect the first.
 - **No `exec quit`** unless the user asked. It stops the client for everyone, and you cannot start it again.
 - **Never edit or delete** files in `sessions/`. They are the evidence.
 - **Never assume an interpretation is a rule.** The `check.*` findings are deviations from *assumptions* (see [§8](#8-consistency-checks)). Report them as observations.
@@ -188,6 +188,9 @@ The first `contract` event after cursor 26 was seq 28: **one snapshot frame of 1
 | `conn <c> pause <s>` | Stops reading for `<s>` seconds once (`receive.paused` / `receive.resumed`) |
 | `conn <c> rcvbuf <bytes>` | Fixed TCP receive buffer (`SO_RCVBUF`) **from the next connection** (0 = OS default with auto-tuning). Follow with `conn <c> close` to apply now. Without it, the OS buffer absorbs megabytes and `slow` never fills the server's queue (A7). `status` `hooks.receiveBufferBytes` / `hooks.deflate` show the values for the *next* connection; the size the OS applied is on `ws.open` |
 | `conn <c> deflate on\|off` | Offer permessage-deflate **from the next connection**. `off` stops compression from hiding the backlog |
+| `conn <c> session keep\|new\|show` | (pmd, pmd2, trd) `keep`: the **next** connect reuses the current session id (the `wsSession` in the URL) once, recorded as `session.reuse`; `new`: cancel that; `show`: the id, the next-connect mode and the socket endpoints (R-41) |
+| `conn <c> cut on\|off` | **Disruptive, Linux only.** Silently drops this connection's TCP flow (its own `local`/`remote` endpoints) with `tools/blackhole.sh` through `sudo -n`: neither side sees anything more of that flow. Needs `Blackhole:Script`; records `net.cut`. `off` removes the cut of the flow `on` was applied to, even after a reconnect (R-44) |
+| `conn <c> drop` | **Disruptive.** Abandons the socket without a close handshake, like `abort`, and records `ws.drop`. After `cut on` the server sees nothing of it (a possible ghost session, NPQ33). Reconnects on a new flow through the back-off (R-44) |
 | `conn pmd2\|stomp open` / `stop` | Starts / stops the optional connections. `stomp stop` sends a STOMP `DISCONNECT` with receipt first |
 
 **Injection and recording**
@@ -216,7 +219,11 @@ Out frames are recorded **after** the send completes. For a frame of 64 KiB or m
 | `tlsub` / `tlunsub` | Throttling limits |
 | `order [k=v …]` | Enters an order. Keys: `side qty price contract portfolio area market tif expire state text`. Defaults: SELL LIMIT GFS qty=3000 price=2500 on a random tradable contract. Needs `csub`, `cfgsub` and `oersub` first |
 | `modify <id\|last> [k=v …]` / `deac <id\|last>` | Modifies or deactivates a cached order |
-| `badorder` / `badmodify` | Deliberately invalid requests (error-path demos) |
+| `badorder` / `badmodify` | Deliberately invalid requests (error-path demos). Refused while the order guard is on |
+| `trading cleanup` | Order guard on: deactivates every active order **this process** entered, waits up to 10 s for the reports, records `guard.cleanup` (R-42) |
+| `trading trip` | Order guard on: trips the guard (`guard.tripped`), runs the cleanup, then refuses every order until restart (R-42) |
+
+**Order guard (R-42, `Trading:Guard:Enabled`, off by default).** Every `order` and `modify` is checked **before** it is sent: test host, allowed (market, area) pairs, portfolio list, contract ACTI and far enough ahead, quantity, TIF and `expire`, the live local view of the area (subscribed, book known), the distance from the best opposite price (or the empty-book bounds), not crossing our own opposite order, and the per-process limits. A refusal fails the command like any failed `exec` (a `.scn` step fails) and records `guard.order-refused` with the `rule`; an accepted check records `guard.order-allowed`. `deac` is always allowed. "Ours" = orders whose `clientOrderId` this process generated (and their successors); other company users' orders are never counted or touched. Cleanup runs at the end of every `run` scenario that entered an order, on `quit`, Ctrl+C / SIGTERM and on a trip. The guard trips on a fill or private trade of one of our orders, on `trading trip`, and when the file `control/STOP` exists (checked every 5 s). `status` shows a `guard` block.
 
 ---
 
@@ -285,7 +292,12 @@ Every event (in `events` replies and in the `.ndjson` files) has these fields:
 | `sso.request` / `sso.token` / `sso.error` | `reason` (connect, refresh, manual-refresh), `durationMs`, `expiresIn`, `validTo`, JWT `claims`. The token itself is never stored |
 | `token.bad-refresh` / `token.refresh-skipped` / `token.expired` | invalid token sent; automatic refresh skipped (`validTo`); expiry reached on an open socket (`connected`) |
 | `ws.connecting` | `attempt`, `isReconnect`, `url`, request headers, deflate offer (`null` = off), requested `receiveBufferBytes` (`null` = OS default) |
-| `ws.open` / `ws.handshake-failed` | `httpStatus`, `responseHeaders`, `durationMs`, effective `receiveBufferBytes` (as the OS reports it); on failure an `error` |
+| `ws.open` / `ws.handshake-failed` | `httpStatus`, `responseHeaders`, `durationMs`, effective `receiveBufferBytes` (as the OS reports it), the socket's `localEndPoint` / `remoteEndPoint` (`ip:port`, R-41; also `local` / `remote` per connection in `status`); on failure an `error` |
+| `session.reuse` | `conn`, `wsSession`: this connect reuses the previous session id (`conn <c> session keep`, R-41) |
+| `net.cut` | `conn`, `wsSession`, `local`, `remote`, `state` (`on` \| `off`), `exit`, `output` of `blackhole.sh` (R-44) |
+| `ws.drop` | `conn`, `wsSession`, `local`, `remote`, `cut` (whether a cut was on): `conn <c> drop`. The back-off then shows `reason` `drop` (R-44) |
+| `guard.order-allowed` / `guard.order-refused` | conn `ALL`. `cmd` (`order` \| `modify` \| `badorder` …), `market`, `area`, `contract`, `side`, `price`, `qty`, `expireMin`, `bestBid`, `bestAsk`, `rule` (`ok`, or the refusing rule: `tripped` `test-host` `not-ours` `market-area` `portfolio` `contract-state` `lead-time` `quantity` `tif` `expire` `book-unknown` `distance` `self-cross` `limit-active` `limit-entries` `limit-modifies` `bad-request`), `detail`, `orderId` (modify) (R-42) |
+| `guard.cleanup` / `guard.tripped` | cleanup: `trigger` (`command`, `scenario <ID>`, `quit`, `ctrl-c`, `sigterm`, `trip`), `deactivated`, `stillActive` (order ids); trip: `reason` (R-42) |
 | `send.start` | `bytes`, `messageType`. Recorded before sending a frame of 64 KiB or more; the `out` frame follows when the send completes |
 | `ws.close-sent` / `ws.close` | `initiator` (client or server), `status`, `statusName`, `description` |
 | `ws.ended` | `endedBy`, `state`, `closeStatus`, `connectedForMs` |
@@ -430,6 +442,7 @@ Find area ids with `exec dasub`, then `events type=delivery_area limit=1 wait=10
 python3 D:/TestFolder/binary-api/session_report.py <sessionDirectory> > report.md
 python3 D:/TestFolder/binary-api/session_report.py <sessionDirectory> --conn PMD --timeline-limit 200
 python3 D:/TestFolder/binary-api/session_report.py <sessionDirectory> --npq    # + NPQ facts
+python3 D:/TestFolder/binary-api/session_report.py <sessionDirectory> --ghost-only   # only the ghost table
 ```
 
 The report contains:
@@ -440,7 +453,8 @@ The report contains:
 - local view per area;
 - contract transitions;
 - check findings;
-- with `--npq`: the facts behind each Nord Pool question (snapshot frames per subscribe, revision gaps, `created_at_ms = 0`, N_11 contracts, unknown fields, error texts, cross-area identity, STOMP id overlap, …), to set next to NP's e-mail replies.
+- with `--npq`: the facts behind each Nord Pool question (snapshot frames per subscribe, revision gaps, `created_at_ms = 0`, N_11 contracts, unknown fields, error texts, cross-area identity, STOMP id overlap, …), to set next to NP's e-mail replies;
+- with `--ghost` (NPQ33): for every `ws.drop`, `abort` (`client.action`), `net.cut on` and scenario mark `… kill … at <ISO time>`, the refused logins ("can login only once"), the first accepted `connected` per connection, and `releasedAfterSec` with a lower bound (last refusal) and an upper bound (first accept).
 
 **Bronze preview.** `bapi.sh bronze seq=<n>` translates one recorded `contract` or `local_view` frame into the `ContractRow` / `LocalViewRow` the PowerDesk connector would write (BPMD-impact-analysis Appendix A) and shows which B24 filter drops each row. `bapi.sh bronze contract=<id> area=<id>` does the same for the current state. S-C5 and S-L3 need the connector's stream state and are not evaluated.
 
@@ -491,11 +505,14 @@ Keep observations (what the data shows) separate from interpretation (what it pr
 - **Configuration** (`BinaryApi` section, usually in the git-ignored `appsettings.local.json`):
   - `Username` and `Password`.
   - `Control:Directory`: the control folder. The `BINARY_API_CONTROL_DIR` environment variable overrides it.
+  - **`BINARY_API_SETTINGS`** (environment variable, R-45): path of one more settings file, read **after** `appsettings.local.json` (it wins). Unset = as before. `tools/session5.sh` uses it for `appsettings.session5.json`.
   - `Recording`: `Directory`; `MemoryCapacity` (20,000 events); `IncludeRaw`; `Redact` (default on: `companyUsers` → count, username → `<username>`, in the recording and in control replies); `RotateMinutes` (60; 0 = one file per connection); `CompressClosedSegments` (gzip closed segments, default off); `CompactDeltas` (store deltas as `raw` only, default off; roughly halves the size); `IndexInterval`.
   - `Guards`: `AutoPrintOffFramesPerSecond` (50), `MinFreeDiskMb` (5,120: `guard.disk-low` hourly), `CriticalFreeDiskMb` (1,024: `raw` recording off), `ChecksSnapshotMinutes` (60).
   - `Pmd:PrintFrames`, `Pmd:SecondConnection` (open PMD2 at startup), `Pmd:ReceiveBufferBytes` (fixed `SO_RCVBUF` for PMD and PMD2, 0 = OS default), `Pmd:Deflate` (default true). The last two can be changed at runtime with `conn <c> rcvbuf` / `deflate`.
   - `Stomp`: `Enabled` (connect at startup), `Host` (SockJS base URL, `wss://` or `ws://`), `Version` (`v1`), `HeartbeatOutgoingMs`, `SsoUrl` (empty = the BPMD one).
   - `Trading:AutoHibe` and `Trading:AbortExisting`.
+  - `Trading:Guard` (R-42, `Enabled` false = no checks, behaviour unchanged): `RequireTestHost` (true: refuse unless the Trading host contains `.test.`), `Allowed` (`[{"Market":"LOCAL","Area":33}, …]`), `Portfolios` (empty = refuse all), `MinLeadHours` (per market, e.g. `{"LOCAL":12,"XBID":3}`), `MaxQuantity`, `MinDistancePercent` (20) / `MinDistanceAbs` (50) (buy ≤ best ask − max(%, abs), sell ≥ best bid + max(%, abs)), `EmptyBookMaxBuy` / `EmptyBookMinSell` (bounds when the opposite side is empty), `AllowedTif` (e.g. `["GTD"]`), `MaxExpireMinutes` (60), `MaxActiveOrders`, `MaxEntriesPerRun`, `MaxModifiesPerRun`. Prices and quantities are in the API's units (prices in cents). Session 5 values: `appsettings.session5.example.json`.
+  - `Blackhole` (R-44): `Script` (path of `blackhole.sh`, or the root-owned copy; empty = `conn <c> cut` disabled), `Sudo` (true: run it as `sudo -n <script>`), `DryRun` (false; true passes `--dry-run`, nothing changes).
   - `Reconnect` (R-32): reconnect back-off. Keys, all optional, defaults = the old behaviour: `InitialDelayMs` (1000), `MaxDelayMs` (30000), `ResetAfterMs` (60000: a connection open this long resets the delay and the attempt counter), `MaxAttempts` (0 = never give up; otherwise `connection.given-up` and the connection is held until `conn <c> resume`), `JitterPercent` (0; ± random share of each delay, 0–50), `ThrottledDelayMs` (0 = off; minimum next delay after a "Login Throttling limit reached" text), `LoginOnceDelayMs` (0 = off; same for "can login only once"), `LoginWarn20s` (8) and `LoginWarn20m` (18) (login counter warnings, global only, record-only). `Pmd:Reconnect` (PMD and PMD2), `Trading:Reconnect` and `Stomp:Reconnect` override the global values key by key. Runtime: `conn <c> backoff`.
   - `Pmd:AutoResubscribe`, `Stomp:AutoResubscribe` (R-31, default false): after a reconnect (not the first connect of the process), re-send the subscriptions the operator had made with the subscribe commands (`csub`, `dasub`, `lvsub`, `tsub`, `pssub`, `h2hsub`, `atcsub`; STOMP `stomp sub`), in the order contracts, delivery areas, local view (one frame with all areas), the rest in the order made. `send …` injections and server errors never change the set; `lvunsub` / `cunsub` / … remove from it. PMD and PMD2 each keep their own set; TRD has none. Runtime: `conn <c> resub on|off|now|show`.
   - `Silence` (R-33): `Enabled` (true; record-only `check.silence` events), `Multiplier` (2.0 × the advertised heartbeat interval; 30000 ms if it is 0 or missing), `StompSilenceMs` (60000), `Reconnect` (false; abort and reconnect on silence). Runtime: `conn <c> silence on|off`, `conn <c> silence reconnect on|off`.
@@ -514,9 +531,45 @@ Keep observations (what the data shows) separate from interpretation (what it pr
     ```
 
     `MaxDelayMs` 300000 matches PowerDesk's own connector (10 s → 5 min). `ThrottledDelayMs` 20 min waits out Nord Pool's 20 logins per 20 minutes per user. STOMP gives up after 10 attempts so that a refused STOMP login cannot eat into the shared login budget; `conn stomp resume` restarts it. Silence reconnect stays off for a passive long run, so a quiet socket is recorded as a finding instead of being hidden; turn it on only for PowerDesk-like recovery. Keep an eye on `status` `logins` and on `logins.warning`.
-  - **Offline testing.** `tools/FakePmdServer` (repository root, see its README) fakes SSO, PMD and a minimal TRD so these features can be tried without Nord Pool: point a scratch copy of the client at it, never at `appsettings.local.json`.
+  - **Offline testing.** `tools/FakePmdServer` (repository root, see its README) fakes SSO, PMD and a minimal TRD so these features can be tried without Nord Pool: point a scratch copy of the client at it, never at `appsettings.local.json`. It also fakes ghost sessions (`--ghost-seconds`, NPQ33) and a minimal order flow for the guard. The guard rules have unit tests: `dotnet test NPS.ID.PublicApi.BinaryApiClient.Tests` (repository root; it links the sources only, so no local settings are copied).
 - **Long runs (24 h):** keep rotation on, consider `CompressClosedSegments` and `CompactDeltas`. With 10 areas the recording grows about 0.9 GB/h uncompressed.
 - **Installed on startup** into the control folder: `bapi.sh`, `README.md` (this guide), `session_report.py` and `extract_evidence.py`. All are overwritten on every start.
 - **Protocol** (for writing your own client):
   1. Write `requests/<id>.tmp`, then rename it to `requests/<id>.json`. The body is `{"command":"…", …}`.
   2. The client claims it as `.work`, writes `responses/<id>.out`, then `responses/<id>.status` last, and renames the request to `.done`.
+
+---
+
+## 13. Unattended session 5 (humans)
+
+`tools/session5.sh` runs session 5 (PLAN-client-R41-R45, R-45) without anyone at the keyboard: it builds and starts the client detached, runs the steps, and survives a client kill. It runs in **WSL2 / Linux** (the silent cut needs `iptables`).
+
+**One-time setup (WSL2 Ubuntu):**
+
+1. Install the tools: `sudo apt-get install -y iptables python3 curl dotnet-sdk-10.0` (or the .NET SDK from the Microsoft feed if the package isn't there).
+2. Use a clone **inside WSL** (e.g. `~/src/public-intraday-api-net-example`), not `/mnt/d`: the build's `obj/` folders must not be shared with Windows builds.
+3. Install a **root-owned copy** of the cut script; never point sudo at a file your user can write (that would be a privilege escalation):
+   ```bash
+   sudo install -o root -g root -m 0755 NPS.ID.PublicApi.BinaryApiClient/tools/blackhole.sh /usr/local/sbin/bapi-blackhole.sh
+   echo "$USER ALL=(root) NOPASSWD: /usr/local/sbin/bapi-blackhole.sh" | sudo tee /etc/sudoers.d/bapi-blackhole
+   sudo chmod 0440 /etc/sudoers.d/bapi-blackhole
+   sudo -n /usr/local/sbin/bapi-blackhole.sh status      # must work without a password prompt
+   ```
+4. Settings: copy `appsettings.session5.example.json` to `~/bapi-session5/appsettings.session5.json` and put the **portfolio ids** (GB LOCAL area 33, NO1 XBID area 3) into `Trading:Guard:Portfolios`. Credentials: in the client's `appsettings.local.json` (copied into the build) or in this file. `Blackhole:Script` = `/usr/local/sbin/bapi-blackhole.sh`. The runner passes the file as `BINARY_API_SETTINGS`, so it wins over `appsettings.local.json`.
+5. O8 runs the STOMP reference client (`NPS.ID.PublicApi.Client`) read-only with its own `appsettings.local.json`. That file is read **after** the command line, so it must not set `Demo:SendOrders`, `Demo:TradingSubscriptions` or `Endpoints:…:Enabled`. The runner checks the client's `session.json` and stops it at once if it runs with anything else than `throttlingLimits` and no demo orders.
+6. Try it offline first: `tools/session5.sh run --fake --time-scale 0.05` (builds the fake servers, uses a copy of the client **without** `appsettings.local.json`, about 10 minutes).
+
+**Run and stop:**
+
+```bash
+cd ~/src/public-intraday-api-net-example/NPS.ID.PublicApi.BinaryApiClient
+nohup tools/session5.sh run > ~/bapi-session5/runner.out 2>&1 &     # walk away
+tools/session5.sh status                                            # steps so far, client, logins, guard
+tools/session5.sh stop                                              # control/STOP: guard trips, cleanup, S5END
+```
+
+- `run [--from <ID>] [--skip <ID,…>] [--new] [--no-build]`. A new `run` resumes after the last finished step (`session5.state.json`); `--new` starts over. `S5_DIR` (default `~/bapi-session5`) holds `control/`, the state, `session5.log`, `client-session5.out` and the client build.
+- Steps: `S5PRE` (preconditions; the only step whose failure stops the run: no other client process, first PMD login accepted, guard enabled with portfolios, free disk ≥ 10 GB; without a working `sudo -n … status` only G1a/G1d are skipped), `S5SETUP` and `A7d` (`tools/session5/*.scn`), `LOC2`, `XMOD2`, `O8`, `G1c`, `G1b`, `G1a`, `G1d`, `G1e` (runner logic: they pick contracts and portfolios, resolve order ids, follow the reconnect probes), `S5END` (always: `trading cleanup`, `quit`, `blackhole.sh clear`, `session5-summary.md` in the last session directory).
+- A failed step is recorded and the run moves on. Probing respects the login budget: at `logins.last20m` ≥ 16 the connection is held until the count is below 12 (`S5_LOGIN_HOLD` / `S5_LOGIN_RESUME`).
+- **Kill switch:** creating `control/STOP` (what `stop` does) trips the order guard within 5 s: our orders are deactivated and every further order is refused. The runner then skips the remaining steps and runs `S5END`.
+- G1b kills the client with `kill -9` and restarts it: the steps after it record into a **new** session directory; the summary lists both.
