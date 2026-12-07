@@ -79,6 +79,12 @@ public class ApplicationWorker
             return;
         }
 
+        var tradingSubscriptions = ResolveTradingSubscriptions();
+        if (tradingSubscriptions is null)
+        {
+            return;
+        }
+
         var marketDataClient = useMarketData
             ? await _clientFactory.CreateAsync(WebSocketClientTarget.MARKET_DATA, _clientId, _cancellationTokenSource.Token)
             : null;
@@ -101,16 +107,15 @@ public class ApplicationWorker
         if (marketDataClient is not null)
             await SubscribeDeliveryAreasAsync(marketDataClient, _cancellationTokenSource.Token);
 
-        if (tradingClient is not null)
-        {
-            // Configurations 
+        // Configurations
+        if (tradingClient is not null && tradingSubscriptions.Contains(DemoOptions.ConfigurationSubscription))
             await SubscribeConfigurationsAsync(tradingClient, _cancellationTokenSource.Token);
 
-            // Order execution report
+        // Order execution report
+        if (tradingClient is not null && tradingSubscriptions.Contains(DemoOptions.OrderExecutionReportSubscription))
             await SubscribeOrderExecutionReportAsync(tradingClient,
                 PublishingMode.STREAMING,
                 _cancellationTokenSource.Token);
-        }
 
         if (marketDataClient is not null)
         {
@@ -124,7 +129,7 @@ public class ApplicationWorker
         }
 
         // Private trades
-        if (tradingClient is not null)
+        if (tradingClient is not null && tradingSubscriptions.Contains(DemoOptions.PrivateTradeSubscription))
             await SubscribePrivateTradesAsync(tradingClient, PublishingMode.STREAMING,
                 _cancellationTokenSource.Token);
 
@@ -144,7 +149,7 @@ public class ApplicationWorker
         }
 
         // Company throttling limits
-        if (tradingClient is not null)
+        if (tradingClient is not null && tradingSubscriptions.Contains(DemoOptions.ThrottlingLimitsSubscription))
             await SubscribeCompanyThrottlingLimitsAsync(tradingClient,
                 PublishingMode.CONFLATED,
                 _cancellationTokenSource.Token);
@@ -191,6 +196,41 @@ public class ApplicationWorker
         }
 
         _cancellationTokenSource.Token.WaitHandle.WaitOne();
+    }
+
+    /// <summary>The trading subscriptions to make, or null (after logging an error) when a configured name is unknown.</summary>
+    private HashSet<string> ResolveTradingSubscriptions()
+    {
+        var configured = _demoOptions.TradingSubscriptions;
+        if (configured is null)
+        {
+            return [.. DemoOptions.AllTradingSubscriptions];
+        }
+
+        var resolved = new HashSet<string>();
+        var unknown = new List<string>();
+        foreach (var name in configured)
+        {
+            var known = DemoOptions.AllTradingSubscriptions
+                .FirstOrDefault(s => string.Equals(s, name, StringComparison.OrdinalIgnoreCase));
+            if (known is null)
+            {
+                unknown.Add(name);
+            }
+            else
+            {
+                resolved.Add(known);
+            }
+        }
+
+        if (unknown.Count > 0)
+        {
+            _logger.LogError("Unknown Demo:TradingSubscriptions value(s): {Unknown}. Allowed: {Allowed}",
+                string.Join(", ", unknown), string.Join(", ", DemoOptions.AllTradingSubscriptions));
+            return null;
+        }
+
+        return resolved;
     }
 
     private async Task SubscribeDeliveryAreasAsync(IClient client,
