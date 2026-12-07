@@ -19,6 +19,7 @@ namespace NPS.ID.PublicApi.Client.Connection;
 public class WebSocketConnector : IAsyncDisposable
 {
     private const string SecureWebSocketProtocol = "wss";
+    private const string PlainWebSocketProtocol = "ws";
 
     private bool _isConnected;
     public bool IsConnected => _isConnected && _webSocket.State == WebSocketState.Open;
@@ -90,7 +91,7 @@ public class WebSocketConnector : IAsyncDisposable
     {
         var sessionId = Guid.NewGuid().ToString("N");
         var uri =
-            $"{SecureWebSocketProtocol}://{_webSocketOptions.Host}:{_webSocketOptions.SslPort}{_webSocketOptions.Uri}/{_serverId}/{sessionId}/websocket";
+            $"{(_webSocketOptions.UseTls ? SecureWebSocketProtocol : PlainWebSocketProtocol)}://{_webSocketOptions.Host}:{_webSocketOptions.SslPort}{_webSocketOptions.Uri}/{_serverId}/{sessionId}/websocket";
 
         _logger.LogDebug("Connecting to: {uri}", uri);
         ConnectionUri = uri;

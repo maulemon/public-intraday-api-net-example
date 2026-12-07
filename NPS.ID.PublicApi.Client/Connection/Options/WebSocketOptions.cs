@@ -3,6 +3,8 @@ namespace NPS.ID.PublicApi.Client.Connection.Options;
 public record WebSocketOptions
 {
     public int SslPort { get; set; } = 443;
+    /// <summary>When false, connects with plain ws:// (local fake servers only). The port still comes from SslPort.</summary>
+    public bool UseTls { get; set; } = true;
     public string Host { get; set; }
     public string Uri { get; set; } = "/user";
     public int HeartbeatOutgoingInterval { get; set; } = 1000;
