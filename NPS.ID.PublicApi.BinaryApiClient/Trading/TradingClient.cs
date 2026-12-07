@@ -22,6 +22,15 @@ public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClien
     /// <summary>Latest trading profile of the user (populated after <c>cfgsub</c>).</summary>
     public ConfigurationCache Configuration { get; } = new();
 
+    /// <summary>Raised for every execution report payload, after the order cache is updated (order guard, R-42).</summary>
+    public event Action<OrderExecutionReportPayload>? ExecutionReportsReceived;
+
+    /// <summary>Raised for every private trade payload (order guard, R-42).</summary>
+    public event Action<PrivateTradePayload>? PrivateTradesReceived;
+
+    /// <summary>Raised for every trading ack (order guard, R-42).</summary>
+    public event Action<TradingAckPayload>? TradingAckReceived;
+
     // -------------------------------------------------------------------------
     // Connection hooks
     // -------------------------------------------------------------------------
@@ -93,15 +102,18 @@ public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClien
 
             case ServerFrame.PayloadOneofCase.TradingAck:
                 TradingPrinters.PrintTradingAck(requestId, serverFrame.TradingAck);
+                TradingAckReceived?.Invoke(serverFrame.TradingAck);
                 break;
 
             case ServerFrame.PayloadOneofCase.OrderExecutionReport:
                 Orders.Apply(serverFrame.OrderExecutionReport);
                 TradingPrinters.PrintOrderExecutionReport(requestId, serverFrame.OrderExecutionReport);
+                ExecutionReportsReceived?.Invoke(serverFrame.OrderExecutionReport);
                 break;
 
             case ServerFrame.PayloadOneofCase.PrivateTrade:
                 TradingPrinters.PrintPrivateTrade(requestId, serverFrame.PrivateTrade);
+                PrivateTradesReceived?.Invoke(serverFrame.PrivateTrade);
                 break;
 
             case ServerFrame.PayloadOneofCase.ThrottlingLimit:
@@ -187,7 +199,7 @@ public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClien
     // Trading requests
     // -------------------------------------------------------------------------
 
-    public async Task SendOrderEntryAsync(OrderEntry entry, string clientOrderId, CancellationToken ct)
+    public async Task<bool> SendOrderEntryAsync(OrderEntry entry, string clientOrderId, CancellationToken ct)
     {
         var order = entry.Orders[0];
         var description =
@@ -197,11 +209,12 @@ public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClien
             (order.HasExpireTimeMs ? $" expire={Format.Time(order.ExpireTimeMs)}" : "") +
             $" client_order_id={clientOrderId}";
 
-        if (await SendTradingRequestAsync(new TradingRequest { Entry = entry }, description, ct))
-            Orders.LastEnteredClientOrderId = clientOrderId;
+        if (!await SendTradingRequestAsync(new TradingRequest { Entry = entry }, description, ct)) return false;
+        Orders.LastEnteredClientOrderId = clientOrderId;
+        return true;
     }
 
-    public Task SendModificationAsync(OrderModification modification, CancellationToken ct)
+    public Task<bool> SendModificationAsync(OrderModification modification, CancellationToken ct)
     {
         var description = modification.OpCase switch
         {

@@ -49,6 +49,8 @@ public sealed partial class ScenarioRunner(CommandProcessor processor, FrameReco
         var total = Stopwatch.StartNew();
 
         await ExecAsync($"mark {id} start: {title}".TrimEnd(' ', ':'), ct);
+        var guard = connections.Guard;
+        var entriesAtStart = guard?.Entries ?? 0;
         var startSeq = recorder.LastSeq;
         var cursor = recorder.LastSeq;
         var ok = true;
@@ -76,6 +78,11 @@ public sealed partial class ScenarioRunner(CommandProcessor processor, FrameReco
             }
         }
 
+        // R-42: a scenario that sent an order ends with a cleanup of our orders (before the end mark).
+        object? cleanup = null;
+        if (guard is { Enabled: true } && guard.Entries > entriesAtStart)
+            cleanup = await guard.CleanupAsync($"scenario {id}");
+
         var end = await ExecAsync($"mark {id} end{(ok ? "" : " (failed)")}", CancellationToken.None);
         var endSeq = recorder.LastSeq;
 
@@ -90,6 +97,7 @@ public sealed partial class ScenarioRunner(CommandProcessor processor, FrameReco
             durationMs = total.ElapsedMilliseconds,
             steps = steps.Select(s => new { line = s.Line, step = s.Text, ok = s.Ok, ms = s.Ms, detail = s.Detail }),
             markEndOk = end.Ok,
+            cleanup,
         });
     }
 

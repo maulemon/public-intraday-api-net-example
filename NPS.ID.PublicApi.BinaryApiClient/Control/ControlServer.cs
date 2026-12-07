@@ -48,7 +48,10 @@ public sealed class ControlServer(
     private readonly DateTime _startedAt = DateTime.UtcNow;
     private readonly HashSet<string> _busy = [];
 
-    public string Root { get; } = Path.GetFullPath(
+    public string Root { get; } = ResolveRoot(settings);
+
+    /// <summary>The control folder: BINARY_API_CONTROL_DIR, else <c>Control:Directory</c>.</summary>
+    public static string ResolveRoot(ControlSettings settings) => Path.GetFullPath(
         Environment.GetEnvironmentVariable("BINARY_API_CONTROL_DIR") is { Length: > 0 } env ? env : settings.Directory);
 
     private string RequestDir => Path.Combine(Root, "requests");
@@ -272,6 +275,7 @@ public sealed class ControlServer(
             tradablePortfolios = trading.Configuration.GetTradablePortfolios().Select(p => p.Id),
             hooks = trading.TestHooks,
         },
+        guard = connections.Guard?.Status(),
     };
 
     private async Task<string> EventsAsync(JsonElement r, CancellationToken ct)
@@ -599,6 +603,7 @@ public sealed class ControlServer(
                       STOMP:  in: connected error heartbeat receipt <topic, e.g. localview contracts>
                               out: connect subscribe unsubscribe send
                       ctl:    scenario.mark control.request control.started guard.* checks.snapshot (conn ALL)
+                              guard.order-allowed guard.order-refused guard.tripped guard.cleanup (order guard, conn ALL)
                               contract.added contract.state-change check.localview check.contract check.cross
                               client.action connection.held connection.resumed receive.paused receive.resumed session.reuse
                               token.bad-refresh token.refresh-skipped token.expired ws.injected sockjs.open sockjs.close

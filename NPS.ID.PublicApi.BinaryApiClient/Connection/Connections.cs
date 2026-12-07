@@ -9,8 +9,11 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Connection;
 /// user (PMD2, R-10) and the STOMP market-data recorder (R-11), which are opened and stopped at runtime.
 /// </summary>
 public sealed class Connections(PmdClient pmd, TradingClient trading, PmdClient pmd2, StompPmdClient stomp, CancellationToken appCt,
-    LoginCounter? logins = null)
+    LoginCounter? logins = null, OrderGuard? guard = null)
 {
+    /// <summary>Order guard (R-42); disabled unless <c>Trading:Guard:Enabled</c>.</summary>
+    public OrderGuard? Guard { get; } = guard;
+
     /// <summary>Logins over the last 20 s / 20 min across all connections (R-32); null when not wired.</summary>
     public LoginCounter? Logins { get; } = logins;
 

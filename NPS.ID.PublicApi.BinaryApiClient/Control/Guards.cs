@@ -1,6 +1,7 @@
 using NPS.ID.PublicApi.BinaryApiClient.Cli;
 using NPS.ID.PublicApi.BinaryApiClient.Connection;
 using NPS.ID.PublicApi.BinaryApiClient.Recording;
+using NPS.ID.PublicApi.BinaryApiClient.Trading;
 
 namespace NPS.ID.PublicApi.BinaryApiClient.Control;
 
@@ -13,16 +14,20 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Control;
 /// <item><c>guard.disk-critical</c>: below <see cref="GuardSettings.CriticalFreeDiskMb"/>; <c>raw</c> recording is switched off</item>
 /// <item><c>checks.snapshot</c>: all check counters and rates, every <see cref="GuardSettings.ChecksSnapshotMinutes"/></item>
 /// </list>
+/// With the order guard on (R-42), the file <c>STOP</c> in the control folder trips it (checked every 5 s, also when
+/// these protections are off).
 /// </summary>
-public sealed class Guards(GuardSettings settings, FrameRecorder recorder, Connections connections)
+public sealed class Guards(GuardSettings settings, FrameRecorder recorder, Connections connections, string? controlRoot = null)
 {
+    private OrderGuard? OrderGuard => connections.Guard is { Enabled: true } g ? g : null;
+
     private DateTime _lastDiskWarning = DateTime.MinValue;
     private DateTime _lastChecksSnapshot = DateTime.UtcNow;
     private bool _critical;
 
     public async Task RunAsync(CancellationToken ct)
     {
-        if (!settings.Enabled) return;
+        if (!settings.Enabled && OrderGuard is null) return;
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
         try
         {
@@ -42,6 +47,10 @@ public sealed class Guards(GuardSettings settings, FrameRecorder recorder, Conne
 
     private void Tick()
     {
+        if (OrderGuard is { Tripped: false } guard && controlRoot is not null && File.Exists(Path.Combine(controlRoot, "STOP")))
+            guard.Trip("control/STOP");
+        if (!settings.Enabled) return;
+
         var now = DateTime.UtcNow;
 
         // Printing thousands of frames per second makes the console the bottleneck.

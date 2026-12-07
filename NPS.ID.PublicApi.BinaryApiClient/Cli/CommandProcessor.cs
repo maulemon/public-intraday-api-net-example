@@ -87,13 +87,16 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
             case "order":
             {
                 var entry = _orders.BuildOrderEntry(ParseOverrides(args), out var clientOrderId);
-                await _trading.SendOrderEntryAsync(entry, clientOrderId, ct);
+                Guard?.CheckEntry(entry); // R-42: throws when refused
+                if (await _trading.SendOrderEntryAsync(entry, clientOrderId, ct)) Guard?.EntrySent(entry, clientOrderId);
                 break;
             }
             case "modify":
             {
                 if (args.Length == 0) throw new CommandException("Usage: modify <orderId|clientOrderId|last> [qty=..] [price=..] [tif=..] [expire=<min>] [text=..]");
-                await _trading.SendModificationAsync(_orders.BuildModify(args[0], ParseOverrides(args[1..])), ct);
+                var modification = _orders.BuildModify(args[0], ParseOverrides(args[1..]));
+                Guard?.CheckModify(modification);
+                if (await _trading.SendModificationAsync(modification, ct)) Guard?.ModifySent();
                 break;
             }
             case "deac":
@@ -104,12 +107,17 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
             }
             case "badorder":
             {
+                Guard?.CheckBadRequest(command);
                 var entry = _orders.BuildInvalidOrderEntry(out var clientOrderId);
                 await _trading.SendOrderEntryAsync(entry, clientOrderId, ct);
                 break;
             }
             case "badmodify":
+                Guard?.CheckBadRequest(command);
                 await _trading.SendModificationAsync(_orders.BuildInvalidModify(), ct);
+                break;
+            case "trading":
+                await TradingGuardAsync(args);
                 break;
 
             // ---------------- Connection flows, injection & recording ----------------
@@ -172,6 +180,7 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
             case "quit":
             case "exit":
             case "q":
+                if (Guard is { Enabled: true } guard) await guard.CleanupAsync("quit"); // R-42
                 await Task.WhenAll(
                     _pmd.CloseAsync("User quit", CancellationToken.None),
                     _trading.CloseAsync("User quit", CancellationToken.None),
@@ -238,6 +247,26 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
             }
         }
         ConsoleIO.Write($"[{target.LogPrefix}] [CONN       ] {result}");
+    }
+
+    private OrderGuard? Guard => connections.Guard;
+
+    /// <summary><c>trading cleanup</c> | <c>trading trip</c> (R-42; only with the order guard on).</summary>
+    private async Task TradingGuardAsync(string[] args)
+    {
+        if (Guard is not { Enabled: true } guard)
+            throw new CommandException("The order guard is off (BinaryApi:Trading:Guard:Enabled).");
+        switch (args.FirstOrDefault()?.ToLowerInvariant())
+        {
+            case "cleanup":
+                await guard.CleanupAsync("command");
+                break;
+            case "trip":
+                ConsoleIO.Write(guard.Trip("command") ? "[GUARD] tripped" : "[GUARD] already tripped");
+                break;
+            default:
+                throw new CommandException("Usage: trading cleanup|trip");
+        }
     }
 
     private async Task StompAsync(string[] args, CancellationToken ct)
@@ -369,6 +398,10 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
               deac <id>              Deactivate a cached order
               badorder               Send an intentionally invalid order entry (demonstrates TradingAck errors)
               badmodify              Send a modify for a non-existent order (demonstrates ITEM_NOT_FOUND)
+              trading cleanup        Order guard on: deactivate all orders this process entered, wait up to 10 s (guard.cleanup)
+              trading trip           Order guard on: trip it (cleanup, then every order is refused until restart)
+                                     With Trading:Guard:Enabled every order/modify is checked first (guard.order-allowed /
+                                     guard.order-refused); badorder and badmodify are refused
 
             Connection flows (<c> = pmd | trd | pmd2 | stomp):
               conn <c> close         Graceful close (1000); reconnects immediately with a new session

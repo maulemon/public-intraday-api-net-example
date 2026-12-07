@@ -27,10 +27,12 @@ if (string.IsNullOrWhiteSpace(settings.Username) || string.IsNullOrWhiteSpace(se
     throw new InvalidOperationException("BinaryApi:Username and BinaryApi:Password must be set in appsettings.json or appsettings.local.json");
 
 using var cts = new CancellationTokenSource();
+OrderGuard? orderGuard = null;
 Console.CancelKeyPress += (_, e) =>
 {
     e.Cancel = true; // prevent immediate termination
-    cts.Cancel();
+    if (orderGuard is { Enabled: true } guard) _ = CleanupThenStop(guard, "ctrl-c"); // R-42
+    else cts.Cancel();
 };
 
 var redactor = new Redactor(settings.Recording.Redact, settings.Username);
@@ -51,7 +53,19 @@ var pmd = new PmdClient(settings, ssoClient, recorder, logins: logins);
 var trading = new TradingClient(settings, ssoClient, recorder, logins);
 var pmd2 = new PmdClient(settings, ssoClient, recorder, conn: "PMD2", logins: logins) { PrintFrames = false };
 var stomp = new StompPmdClient(settings, new SsoClient(settings, settings.Stomp.SsoUrl), recorder, logins);
-var connections = new Connections(pmd, trading, pmd2, stomp, cts.Token, logins);
+orderGuard = new OrderGuard(settings.Trading.Guard, settings.Trading.Host, trading, pmd, recorder);
+var connections = new Connections(pmd, trading, pmd2, stomp, cts.Token, logins, orderGuard);
+
+// R-42: with the order guard on, SIGTERM deactivates our orders before the client stops (otherwise the default applies).
+using var sigterm = orderGuard.Enabled
+    ? System.Runtime.InteropServices.PosixSignalRegistration.Create(System.Runtime.InteropServices.PosixSignal.SIGTERM, ctx =>
+    {
+        ctx.Cancel = true;
+        _ = CleanupThenStop(orderGuard, "sigterm");
+    })
+    : null;
+if (orderGuard.Enabled)
+    Console.WriteLine($"Order guard:  ON (Trading:Guard) — portfolios {settings.Trading.Guard.Portfolios.Count}, allowed {string.Join(", ", settings.Trading.Guard.Allowed.Select(a => $"{a.Market}/{a.Area}"))}");
 var processor = new CommandProcessor(connections, recorder);
 var commands = new CommandLoop(processor, keepAliveWithoutInput: settings.Control.Enabled);
 
@@ -75,7 +89,8 @@ if (settings.Control.Enabled)
 }
 
 // Background protections; they do not keep the application alive.
-var guards = new Guards(settings.Guards, recorder, connections).RunAsync(cts.Token);
+var guards = new Guards(settings.Guards, recorder, connections,
+    settings.Control.Enabled ? ControlServer.ResolveRoot(settings.Control) : null).RunAsync(cts.Token);
 
 await Task.WhenAny(tasks);
 await cts.CancelAsync();
@@ -92,3 +107,10 @@ catch (OperationCanceledException)
 
 ConsoleIO.Tee = null;
 Console.WriteLine("Bye.");
+
+async Task CleanupThenStop(OrderGuard guard, string trigger)
+{
+    try { await guard.CleanupAsync(trigger); }
+    catch (Exception ex) { ConsoleIO.WriteError($"[GUARD] cleanup on {trigger} failed: {ex.Message}"); }
+    finally { await cts.CancelAsync(); }
+}

@@ -376,6 +376,22 @@ public sealed class LocalViewState(ContractCache contracts, CheckReporter checks
         }
     }
 
+    /// <summary>
+    /// Best prices of one book for the order guard (R-42). <c>AreaKnown</c> = the area's snapshot arrived in this
+    /// session (subscribed); a known area without a book for the contract is an empty book.
+    /// </summary>
+    public (bool AreaKnown, long? BestBid, long? BestAsk) Best(int area, MarketType market, long contractId)
+    {
+        lock (_lock)
+        {
+            var known = _areas.TryGetValue(area, out var state) && state.HasSnapshot;
+            if (!known || !_books.TryGetValue((area, market, contractId), out var book)) return (known, null, null);
+            return (true,
+                book.Buy.Count > 0 ? book.Buy.Values.Max(o => o.Price) : null,
+                book.Sell.Count > 0 ? book.Sell.Values.Min(o => o.Price) : null);
+        }
+    }
+
     /// <summary>Current rebuilt books for an area and contract (one per market type), or empty.</summary>
     public IReadOnlyList<(MarketType Market, long Revision, IReadOnlyList<Order> Buy, IReadOnlyList<Order> Sell, DateTime LastUpdate)> Books(int area, long contractId)
     {

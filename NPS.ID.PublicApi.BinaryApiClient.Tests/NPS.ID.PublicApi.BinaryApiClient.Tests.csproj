@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Google.Protobuf" Version="3.34.0" />
+    <PackageReference Include="Grpc.Tools" Version="2.78.0">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <!-- Only the pure rule code is linked, not the client project: a project reference would copy the client's
+       appsettings files (including the git-ignored appsettings.local.json) into this output folder. -->
+  <ItemGroup>
+    <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Trading\GuardRules.cs" Link="Linked\GuardRules.cs" />
+    <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\BinaryApiSettings.cs" Link="Linked\BinaryApiSettings.cs" />
+    <Protobuf Include="..\NPS.ID.PublicApi.BinaryApiClient\Proto\pmd.api.v2.proto" Link="Proto\pmd.api.v2.proto" GrpcServices="None" />
+    <Protobuf Include="..\NPS.ID.PublicApi.BinaryApiClient\Proto\trading.api.v2.proto" Link="Proto\trading.api.v2.proto" GrpcServices="None" />
+  </ItemGroup>
+
+</Project>

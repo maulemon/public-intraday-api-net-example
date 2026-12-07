@@ -40,6 +40,9 @@ public class BinaryApiSettings
 
     /// <summary>Silence check: records when an open socket receives nothing for too long (R-33).</summary>
     public SilenceSettings Silence { get; set; } = new();
+
+    /// <summary>Silent network cut of one flow (<c>conn &lt;c&gt; cut</c>, R-44). Disabled unless <c>Script</c> is set.</summary>
+    public BlackholeSettings Blackhole { get; set; } = new();
 }
 
 /// <summary>Silence check (R-33): no inbound message of any kind (data, heartbeat, error, SockJS <c>h</c>) for too long.</summary>
@@ -234,4 +237,81 @@ public class TradingSettings
 
     /// <summary>Reconnect back-off override for TRD (R-32).</summary>
     public ReconnectSettings Reconnect { get; set; } = new();
+
+    /// <summary>Order guard for unattended trading (R-42). Off by default: <c>order</c>/<c>modify</c> behave as before.</summary>
+    public TradingGuardSettings Guard { get; set; } = new();
+}
+
+/// <summary>
+/// Order guard (R-42): every <c>order</c> and <c>modify</c> is checked before it is sent; refused commands fail.
+/// Prices and quantities are in the API's units (prices in cents of the area currency). Lists have no default items:
+/// configuration binding appends array items to an existing list.
+/// </summary>
+public class TradingGuardSettings
+{
+    /// <summary>Off = no checks, no cleanup, no trip (the client behaves as before).</summary>
+    public bool Enabled { get; set; }
+
+    /// <summary>Refuse every order when the Trading host does not contain <c>.test.</c>.</summary>
+    public bool RequireTestHost { get; set; } = true;
+
+    /// <summary>Allowed (market, delivery area) pairs, e.g. <c>{"market":"LOCAL","area":33}</c>. Empty = refuse all.</summary>
+    public List<GuardMarketArea> Allowed { get; set; } = [];
+
+    /// <summary>Allowed portfolio ids (from local configuration only). Empty = refuse all.</summary>
+    public List<string> Portfolios { get; set; } = [];
+
+    /// <summary>Minimum hours from now to the contract's delivery start, per market (<c>LOCAL</c>, <c>XBID</c>). A missing market = 0.</summary>
+    public Dictionary<string, double> MinLeadHours { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Maximum quantity per order, in the API's quantity unit.</summary>
+    public long MaxQuantity { get; set; }
+
+    /// <summary>Minimum distance from the best opposite price, in percent of that price.</summary>
+    public double MinDistancePercent { get; set; } = 20;
+
+    /// <summary>Minimum distance from the best opposite price, in price units; the larger of the two applies.</summary>
+    public long MinDistanceAbs { get; set; } = 50;
+
+    /// <summary>Highest buy price when the opposite (sell) side of the book is empty.</summary>
+    public long EmptyBookMaxBuy { get; set; }
+
+    /// <summary>Lowest sell price when the opposite (buy) side of the book is empty.</summary>
+    public long EmptyBookMinSell { get; set; } = long.MaxValue;
+
+    /// <summary>Allowed time-in-force values (<c>GTD</c>, <c>GFS</c>, <c>IOC</c>, <c>FOK</c>). Empty = refuse all.</summary>
+    public List<string> AllowedTif { get; set; } = [];
+
+    /// <summary>Every order must carry an expiry at most this many minutes ahead.</summary>
+    public int MaxExpireMinutes { get; set; } = 60;
+
+    /// <summary>Orders entered by this process that are active (or sent and not yet reported) at the same time.</summary>
+    public int MaxActiveOrders { get; set; }
+
+    /// <summary>Order entries sent by this process.</summary>
+    public int MaxEntriesPerRun { get; set; }
+
+    /// <summary>Modifications sent by this process.</summary>
+    public int MaxModifiesPerRun { get; set; }
+}
+
+public class GuardMarketArea
+{
+    /// <summary><c>LOCAL</c> or <c>XBID</c>.</summary>
+    public string Market { get; set; } = "";
+
+    public int Area { get; set; }
+}
+
+/// <summary>Silent network cut of one TCP flow through <c>tools/blackhole.sh</c> (R-44, Linux only).</summary>
+public class BlackholeSettings
+{
+    /// <summary>Full path of <c>blackhole.sh</c>. Empty = <c>conn &lt;c&gt; cut</c> is disabled.</summary>
+    public string Script { get; set; } = "";
+
+    /// <summary>Run the script through <c>sudo -n</c> (the script needs root).</summary>
+    public bool Sudo { get; set; } = true;
+
+    /// <summary>Pass <c>--dry-run</c>: the script prints the iptables commands instead of running them (offline tests).</summary>
+    public bool DryRun { get; set; }
 }
