@@ -22,6 +22,15 @@ public static class SsoClientServiceCollectionExtensions
         return services;
     }
     
+    public static IServiceCollection AddDemoOptions(this IServiceCollection services)
+    {
+        services.AddOptions<DemoOptions>()
+            .BindConfiguration(DemoOptions.SectionName)
+            .ValidateOnStart();
+
+        return services;
+    }
+
     public static IServiceCollection AddCredentialsOptions(this IServiceCollection services)
     {
         services.AddOptions<CredentialsOptions>()

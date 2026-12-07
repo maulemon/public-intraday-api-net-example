@@ -22,7 +22,8 @@ namespace NPS.ID.PublicApi.Client;
 public class ApplicationWorker
 {
     private readonly ILogger<ApplicationWorker> _logger;
-    
+    private readonly DemoOptions _demoOptions;
+
     private readonly JsonSerializerOptions _settings = new()
     {
         Converters =
@@ -47,9 +48,11 @@ public class ApplicationWorker
     public ApplicationWorker(
         ILogger<ApplicationWorker> logger,
         IOptions<CredentialsOptions> credentialsOptions,
+        IOptions<DemoOptions> demoOptions,
         StompClientFactory clientFactory)
     {
         _logger = logger;
+        _demoOptions = demoOptions.Value;
         _cancellationTokenSource = new CancellationTokenSource();
         _clientFactory = clientFactory;
         _subscribeRequestBuilder = SubscribeRequestBuilder.CreateBuilder(credentialsOptions.Value.UserName, Version);
@@ -125,24 +128,31 @@ public class ApplicationWorker
         await SubscribeAtcCapacitiesAsync(marketDataClient, PublishingMode.CONFLATED,
             _cancellationTokenSource.Token);
 
-        // Order 
-        // We wait some time in hope to get some example contracts and configurations that are needed for preparing example order request
-        Thread.Sleep(5000);
-        await SendOrderEntryRequestAsync(tradingClient, 
-            _cancellationTokenSource.Token);
-        // Wait before order modification
-        Thread.Sleep(5000);
-        await SendOrderModificationRequestAsync(tradingClient,
-            _cancellationTokenSource.Token);
-        
-         // Wait before invalid order request
-         Thread.Sleep(5000);
-         await SendInvalidOrderEntryRequestAsync(tradingClient,
-             _cancellationTokenSource.Token);
-         // Wait before invalid order modification request
-         Thread.Sleep(5000);
-         await SendInvalidOrderModificationRequestAsync(tradingClient,
-             _cancellationTokenSource.Token);
+        if (_demoOptions.SendOrders)
+        {
+            // Order
+            // We wait some time in hope to get some example contracts and configurations that are needed for preparing example order request
+            Thread.Sleep(5000);
+            await SendOrderEntryRequestAsync(tradingClient,
+                _cancellationTokenSource.Token);
+            // Wait before order modification
+            Thread.Sleep(5000);
+            await SendOrderModificationRequestAsync(tradingClient,
+                _cancellationTokenSource.Token);
+
+            // Wait before invalid order request
+            Thread.Sleep(5000);
+            await SendInvalidOrderEntryRequestAsync(tradingClient,
+                _cancellationTokenSource.Token);
+            // Wait before invalid order modification request
+            Thread.Sleep(5000);
+            await SendInvalidOrderModificationRequestAsync(tradingClient,
+                _cancellationTokenSource.Token);
+        }
+        else
+        {
+            _logger.LogInformation("Demo orders disabled (Demo:SendOrders=false)");
+        }
 
         _cancellationTokenSource.Token.WaitHandle.WaitOne();
     }

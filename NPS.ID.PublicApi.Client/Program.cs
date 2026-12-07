@@ -15,6 +15,7 @@ builder.Logging.AddConsole();
 
 builder.Services
     .AddEndpointsOptions()
+    .AddDemoOptions()
     .AddCredentialsOptions()
     .AddSsoClientOptions();
 
