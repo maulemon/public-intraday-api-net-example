@@ -15,6 +15,7 @@
 #   S5_SETTINGS        settings file read last by the client (default $S5_DIR/appsettings.session5.json);
 #                      passed as BINARY_API_SETTINGS. Not used with --fake.
 #   S5_LOGIN_HOLD/RESUME  login budget: hold probing at logins.last20m >= HOLD, resume below RESUME (16/12)
+#   S5_PROBE_MS[_<ID>] G1 probe interval after "can login only once", per step or for all (default 15000; R-52)
 #   S5_QTY             order quantity for LOC2/XMOD2 (default: half of Guard:MaxQuantity)
 #   S5_REF_CLIENT      the STOMP reference client project for O8 (default: <repo>/NPS.ID.PublicApi.Client)
 #
@@ -185,8 +186,14 @@ watch_login() {
   [ -n "$W_ACCEPT" ]
 }
 
-# Back-off for the probes: 90 s after "can login only once", no jitter (scaled in --fake, at least 5 s).
-probe_backoff() { local ms=$(( $(T 90 5) * 1000 )); x conn "$1" backoff loginonce="$ms" max="$ms" jitter=0 >/dev/null; }
+# Back-off for the probes after "can login only once", no jitter (scaled in --fake, at least 5 s). R-52: the interval is
+# S5_PROBE_MS_<step> (e.g. S5_PROBE_MS_G1a), else S5_PROBE_MS, else 15000 (session 5 ran with 90000).
+probe_backoff() {
+  local var="S5_PROBE_MS_${CUR_STEP:-none}" ms
+  ms="${!var:-${S5_PROBE_MS:-15000}}"
+  ms=$(( $(T "$(( ms / 1000 ))" 5) * 1000 ))
+  x conn "$1" backoff loginonce="$ms" max="$ms" jitter=0 >/dev/null
+}
 
 # ----------------------------------------------------------------------------- steps
 
@@ -295,7 +302,7 @@ step_LOC2() {
 }
 
 step_XMOD2() {
-  mark "XMOD2 start: XBID quantity up/down on own NO1 order (NPQ34, NPQ42)"
+  mark "XMOD2 start: XBID quantity up/down on own FI (area 3) order (NPQ34, NPQ42)"
   order_cycle XMOD2 XBID 3 3 qtyup qtydown price deac; local rc=$?
   mark "XMOD2 end"; return $rc
 }
@@ -304,10 +311,11 @@ step_O8() {
   if [ "$MODE" = fake ]; then STEP_REASON="fake mode"; return 2; fi
   local ref="${S5_REF_CLIENT:-$REPO/NPS.ID.PublicApi.Client}" out="$S5_DIR/o8-client.out" dll pid dir
   mark "O8 start: STOMP reference client, throttlingLimits only, 3 min"
-  dotnet build -c Release -v q "$ref" >/dev/null || { STEP_REASON="reference client build failed"; mark "O8 end (failed)"; return 1; }
+  ref_client_build "$ref" "$S5_DIR/o8-build.log" || { STEP_REASON="$REF_REASON"; mark "O8 end (failed)"; return 1; }
   dll="$(ls "$ref"/bin/Release/net*/NPS.ID.PublicApi.Client.dll 2>/dev/null | head -1)"
+  # R-50: the recording folder on the command line (the reference client lets the command line win over its local file).
   (cd "$ref" || exit 1; nohup dotnet "$dll" Demo:TradingSubscriptions:0=throttlingLimits Demo:SendOrders=false \
-     < /dev/null > "$out" 2>&1 & echo $! > "$S5_DIR/o8.pid")
+     Recording:Directory="$S5_DIR/o8-recordings" < /dev/null > "$out" 2>&1 & echo $! > "$S5_DIR/o8.pid")
   pid="$(cat "$S5_DIR/o8.pid")"
   local i; for i in $(seq 1 30); do sleep 1; dir="$(grep -o 'Recording to .*' "$out" | head -1 | sed 's/^Recording to //')"; [ -n "$dir" ] && break; done
   # Its appsettings.local.json wins over the command line: check what it actually runs with.
@@ -316,16 +324,33 @@ step_O8() {
     bad="$(lib json "'' if (not d.get('demoSendOrders') and d.get('tradingSubscriptions') == ['throttlingLimits']) else 'demoSendOrders=%s tradingSubscriptions=%s' % (d.get('demoSendOrders'), d.get('tradingSubscriptions'))" < "$dir/session.json")"
   else bad="no session.json found"; fi
   if [ -n "$bad" ]; then
-    kill -INT "$pid" 2>/dev/null; sleep 10; kill -9 "$pid" 2>/dev/null
+    kill -TERM "$pid" 2>/dev/null; sleep 10; kill -9 "$pid" 2>/dev/null
     STEP_REASON="reference client stopped at once: $bad"; mark "O8 end (failed)"; return 1
   fi
   state set o8Recording "\"$dir\""; kv recording "\"$dir\""
   zz 180
-  kill -INT "$pid" 2>/dev/null
+  # R-47: SIGTERM (a background job of a non-interactive bash ignores SIGINT); its ProcessExit handler sends the
+  # STOMP DISCONNECT with receipt and records client.stopped with the receipts.
+  kill -TERM "$pid" 2>/dev/null
   for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-  kill -0 "$pid" 2>/dev/null && { kill -9 "$pid"; kv stop "\"killed after 30 s\""; } || kv stop "\"SIGINT, exited\""
-  kv disconnectReceipt "$(grep -ci 'receipt' "$out" || true)"
+  kill -0 "$pid" 2>/dev/null && { kill -9 "$pid"; kv stop "\"killed after 30 s\""; } || kv stop "\"SIGTERM, exited\""
+  local receipts; receipts="$(lib ref-receipts "$dir")"
+  kv disconnectReceipt "${receipts:-\"no client.stopped in the recording\"}"
   mark "O8 end"
+}
+
+# R-46: the reference client targets .NET 8 and needs NP's NuGet package (AGENTS.md §13). Builds it, keeps the output
+# in <log>; on failure sets REF_REASON and logs the last lines.
+ref_client_build() {
+  local ref="$1" out="$2"
+  if ! dotnet --list-runtimes 2>/dev/null | grep -q '^Microsoft.NETCore.App 8\.'; then
+    REF_REASON=".NET 8 runtime missing (dotnet --list-runtimes; install dotnet-runtime-8.0)"; log "  $REF_REASON"; return 1
+  fi
+  dotnet build -c Release -v q "$ref" > "$out" 2>&1 && return 0
+  REF_REASON="reference client build failed, see $out: $(grep -m3 -E 'error|NU1' "$out" | tr -s ' \n' ' ' | cut -c1-300)"
+  log "  reference client build failed; last lines of $out:"
+  tail -n 15 "$out" | while IFS= read -r l; do log "    $l"; done
+  return 1
 }
 
 step_A7d() {
@@ -446,9 +471,14 @@ step_S5END() {
     "${cmd[@]}" >/dev/null 2>&1 && kv blackholeClear "\"ok\"" || kv blackholeClear "\"failed: ${cmd[*]}\""
   fi
   stop_fakes
+}
+
+# R-51: the summary is written after S5END has finished, so it shows S5END's outcome.
+write_summary() {
   local dir; dir="$(state get sessionDirs | J "d[-1] if d else ''")"
-  if [ -n "$dir" ]; then
-    lib summary "$STATE" "$HERE/session_report.py" "$dir/session5-summary.md" >/dev/null && kv summary "\"$dir/session5-summary.md\""
+  [ -n "$dir" ] || return 0
+  if lib summary "$STATE" "$HERE/session_report.py" "$dir/session5-summary.md" >/dev/null; then
+    state set summary "\"$dir/session5-summary.md\""
   fi
 }
 
@@ -465,6 +495,7 @@ run_step() {
     log "$id: client not running, restarting it"; start_client || { state step "$id" failed reason="\"client down\""; return 0; }
   fi
   local from=""; client_alive && from="$(st "d['lastSeq']" 2>/dev/null)"
+  CUR_STEP="$id"
   state step "$id" running startSeq="${from:-null}"
   log "$id start"
   "step_$id"; rc=$?
@@ -514,7 +545,7 @@ cmd_run() {
     if ! client_alive; then start_client || { log "client did not start"; exit 1; }; fi
     probe_backoff pmd >/dev/null 2>&1 || true
   fi
-  trap 'log "interrupted"; run_step S5END; exit 130' INT TERM
+  trap 'log "interrupted"; run_step S5END; write_summary; exit 130' INT TERM
   for id in "${STEPS[@]}"; do
     [ "$id" = "$FROM" ] && started=1
     [ "$started" = 1 ] || continue
@@ -525,8 +556,9 @@ cmd_run() {
   done
   trap - INT TERM
   run_step S5END
+  write_summary
   rm -f "$S5_DIR/runner.pid"
-  log "done; summary: $(state get steps | J "d.get('S5END', {}).get('summary', '-')")"
+  log "done; summary: $(state get summary)"
 }
 
 cmd_status() {
@@ -549,6 +581,7 @@ cmd_stop() {
   SETTINGS="$(state get settings)"
   sleep 5
   run_step S5END
+  write_summary
 }
 
 case "${1:-}" in

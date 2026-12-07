@@ -10,6 +10,8 @@ var builder = Host.CreateApplicationBuilder(args);
 
 // Git-ignored overrides (credentials etc.)
 builder.Configuration.AddJsonFile("appsettings.local.json", optional: true, reloadOnChange: false);
+// The command line still wins over the local file (e.g. Recording:Directory or Demo:SendOrders=false from a runner).
+builder.Configuration.AddCommandLine(args);
 
 builder.Logging.AddConsole();
 

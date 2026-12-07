@@ -13,6 +13,7 @@
     s5lib.py our-order <contractId>                         stdin: orders array; latest ACTI order not of a colleague
     s5lib.py probe-batch                                     stdin: events reply; prints JSON {cursor, refusals, ...}
     s5lib.py summary <stateFile> <reportScript> <out.md>
+    s5lib.py ref-receipts <recordingDir>                     the reference client's DISCONNECT receipts (client.stopped)
 """
 import json
 import os
@@ -93,6 +94,8 @@ def cmd_state(args):
         save_state(path, d)
     elif op == "step":
         sid, status = rest[0], rest[1]
+        if status == "running":
+            d["steps"].pop(sid, None)  # R-48: a rerun starts from an empty entry (no stale fields of an earlier attempt)
         s = d["steps"].setdefault(sid, {})
         s["status"] = status
         for kv in rest[2:]:
@@ -265,6 +268,18 @@ def cmd_probe_batch(args):
     print(json.dumps(out))
 
 
+def cmd_ref_receipts(args):
+    """R-47: the reference client's client.stopped event (its DISCONNECT receipts per connection), as JSON, or ''."""
+    found = None
+    for p in sorted(Path(args[0]).glob("*.ndjson")):
+        with open(p, encoding="utf-8") as f:
+            for line in f:
+                if '"client.stopped"' in line:
+                    e = json.loads(line)
+                    found = (e.get("data") or {}).get("receipts", e.get("data"))
+    print(json.dumps(found) if found is not None else "")
+
+
 # --------------------------------------------------------------------------- summary
 
 def guard_events(session_dir):
@@ -318,9 +333,10 @@ def cmd_summary(args):
     lines += ["", "## Evidence to extract", "", "```bash"]
     here = Path(report_script).parent
     for sid, s in d["steps"].items():
-        if s.get("status") in ("ran", "failed") and sid not in ("S5PRE", "S5END"):
+        if s.get("status") in ("ran", "failed") and not sid.endswith(("PRE", "END")):
             sd = s.get("sessionDir") or (d.get("sessionDirs") or ["<session>"])[-1]
-            lines.append(f"python3 {here / 'extract_evidence.py'} '{sd}' evidence/{sid} {sid} --mark")
+            # R-51: the extractor writes <outDir>/<ID>/ itself
+            lines.append(f"python3 {here / 'extract_evidence.py'} '{sd}' evidence {sid} --mark")
     lines += ["```", ""]
     o8 = d.get("o8Recording")
     if o8:
@@ -338,7 +354,7 @@ def main():
         "state": cmd_state, "setting": cmd_setting, "fake-settings": cmd_fake_settings, "json": cmd_json,
         "scale": cmd_scale, "pick-contract": cmd_pick_contract, "our-order": cmd_our_order, "buy-price": cmd_buy_price,
         "pick-portfolio": cmd_pick_portfolio, "since": cmd_since,
-        "probe-batch": cmd_probe_batch, "summary": cmd_summary,
+        "probe-batch": cmd_probe_batch, "summary": cmd_summary, "ref-receipts": cmd_ref_receipts,
     }[cmd](args)
 
 
