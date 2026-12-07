@@ -667,7 +667,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             (local, remote, session) = (_localEndPoint, _remoteEndPoint, _wsSession);
         }
 
-        var (exit, output) = await RunBlackholeAsync(script, state, local, remote, ct);
+        var (exit, output) = await BlackholeRunner.RunAsync(Blackhole!, [state, local, remote], l => Log("CUT", l), ct);
         recorder.RecordControl(LogPrefix, "net.cut", session,
             new { conn = LogPrefix, wsSession = session, local, remote, state, exit, output });
         if (exit != 0) throw new InvalidOperationException($"blackhole.sh {state} failed (exit {exit}): {output}");
@@ -675,50 +675,15 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         return $"cut {state}: {local} <-> {remote} (wsSession {session}){(Blackhole!.DryRun ? " [dry-run]" : "")}";
     }
 
-    /// <summary>Runs <c>[sudo -n] blackhole.sh [--dry-run] on|off local remote</c>; returns the exit code and output.</summary>
-    private async Task<(int Exit, string Output)> RunBlackholeAsync(string script, string state, string local, string remote, CancellationToken ct)
-    {
-        var settings = Blackhole!;
-        var psi = new ProcessStartInfo { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
-        var scriptArgs = new List<string>();
-        if (settings.DryRun) scriptArgs.Add("--dry-run");
-        scriptArgs.AddRange([state, local, remote]);
+    /// <summary>
+    /// <c>net cut</c> (R-53) cut or uncut this connection's flow together with others: remembers the flow like
+    /// <c>conn … cut</c>, so <c>conn … drop</c> reports <c>cut: true</c> and <c>conn … cut off</c> removes it.
+    /// </summary>
+    internal void NoteCut(string local, string remote, string? session, bool on) =>
+        _cutFlow = on ? (local, remote, session) : null;
 
-        if (settings.Sudo)
-        {
-            psi.FileName = "sudo";
-            psi.ArgumentList.Add("-n");
-            psi.ArgumentList.Add(script);
-        }
-        else if (OperatingSystem.IsWindows())
-        {
-            psi.FileName = "bash"; // offline tests on Windows (Git Bash), dry-run only
-            psi.ArgumentList.Add(script);
-        }
-        else
-        {
-            psi.FileName = script;
-        }
-        foreach (var a in scriptArgs) psi.ArgumentList.Add(a);
-
-        using var process = Process.Start(psi) ?? throw new InvalidOperationException($"Cannot start {psi.FileName}.");
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(30));
-        var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
-        var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
-        try
-        {
-            await process.WaitForExitAsync(timeout.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            try { process.Kill(); } catch (InvalidOperationException) { }
-            return (-1, "timeout after 30 s");
-        }
-        var output = ((await stdout) + (await stderr)).Trim();
-        foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries)) Log("CUT", line.TrimEnd('\r'));
-        return (process.ExitCode, output);
-    }
+    /// <summary>The flow <c>cut on</c> / <c>net cut on</c> was applied to, if any.</summary>
+    internal (string Local, string Remote, string? WsSession)? CutFlow => _cutFlow;
 
     /// <summary><c>ip:port</c>; an IPv4-mapped IPv6 address is written as IPv4.</summary>
     private static string? FormatEndPoint(EndPoint? endPoint) => endPoint switch

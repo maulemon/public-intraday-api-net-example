@@ -124,6 +124,9 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
             case "conn":
                 await ConnAsync(args, ct);
                 break;
+            case "net":
+                await NetAsync(args, ct);
+                break;
             case "send":
             {
                 if (args.Length < 2) throw new CommandException($"Usage: send <{Connections.Names}> <json|b64|text|size> <argument…>");
@@ -247,6 +250,73 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
             }
         }
         ConsoleIO.Write($"[{target.LogPrefix}] [CONN       ] {result}");
+    }
+
+    /// <summary>
+    /// <c>net cut &lt;conn,conn,…&gt; on|off</c>: cuts the TCP flows of several connections with ONE
+    /// <c>blackhole.sh on-many</c> call, so they go silent together (R-53). <c>net outage &lt;seconds&gt;</c>: drops all
+    /// non-loopback traffic for that long (<c>blackhole.sh outage on --auto-off</c>); the client leaves its sockets alone,
+    /// so they end only by its own silence check or a send failure, as in a real outage.
+    /// </summary>
+    private async Task NetAsync(string[] args, CancellationToken ct)
+    {
+        const string usage = "Usage: net cut <conn,conn,…> on|off  (e.g. net cut pmd,trd on) | net outage <seconds> (1-120)";
+        var settings = _pmd.Blackhole ?? new BlackholeSettings();
+        switch (args.FirstOrDefault()?.ToLowerInvariant())
+        {
+            case "cut" when args.Length == 3 && args[2].ToLowerInvariant() is "on" or "off":
+            {
+                var state = args[2].ToLowerInvariant();
+                BlackholeRunner.RequireScript(settings, "net cut");
+                var targets = args[1].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Select(n => connections.Find(n) ?? throw new CommandException($"Unknown connection '{n}'. Use {Connections.Names}."))
+                    .Distinct().ToList();
+                if (targets.Count == 0) throw new CommandException(usage);
+
+                var flows = new List<(WebSocketConnection Conn, string Local, string Remote, string? Session)>();
+                foreach (var c in targets)
+                {
+                    if (state == "off" && c.CutFlow is { } cut) flows.Add((c, cut.Local, cut.Remote, cut.WsSession));
+                    else if (state == "on" && !c.IsConnected) throw new CommandException($"{c.LogPrefix} is not connected.");
+                    else if (c.LocalEndPoint is { } l && c.RemoteEndPoint is { } r) flows.Add((c, l, r, c.WsSession));
+                    else throw new CommandException($"{c.LogPrefix}: no socket endpoints known.");
+                }
+
+                var (exit, output) = await BlackholeRunner.RunAsync(settings,
+                    [state == "on" ? "on-many" : "off-many", .. flows.Select(f => $"{f.Local}={f.Remote}")],
+                    l => ConsoleIO.Write($"[NET] [CUT        ] {l}"), ct);
+                recorder.RecordControl(FrameRecorder.AllConnections, "net.cut", null, new
+                {
+                    conns = flows.Select(f => f.Conn.LogPrefix).ToArray(),
+                    flows = flows.Select(f => new { conn = f.Conn.LogPrefix, wsSession = f.Session, local = f.Local, remote = f.Remote }).ToArray(),
+                    state,
+                    exit,
+                    output,
+                });
+                if (exit != 0) throw new CommandException($"blackhole.sh {state}-many failed (exit {exit}): {output}");
+                foreach (var f in flows) f.Conn.NoteCut(f.Local, f.Remote, f.Session, state == "on");
+                ConsoleIO.Write($"[NET] cut {state}: {string.Join(", ", flows.Select(f => $"{f.Conn.LogPrefix} {f.Local} <-> {f.Remote}"))}" +
+                                (settings.DryRun ? " [dry-run]" : ""));
+                break;
+            }
+            case "outage" when args.Length == 2:
+            {
+                if (!int.TryParse(args[1], out var seconds) || seconds is < 1 or > 120)
+                    throw new CommandException("Usage: net outage <seconds> (1-120; blackhole.sh restores the network by itself after that)");
+                BlackholeRunner.RequireScript(settings, "net outage");
+                var until = DateTime.UtcNow.AddSeconds(seconds);
+                var (exit, output) = await BlackholeRunner.RunAsync(settings, ["outage", "on", "--auto-off", seconds.ToString()],
+                    l => ConsoleIO.Write($"[NET] [OUTAGE     ] {l}"), ct);
+                recorder.RecordControl(FrameRecorder.AllConnections, "net.outage", null,
+                    new { state = "on", seconds, until, exit, output });
+                if (exit != 0) throw new CommandException($"blackhole.sh outage on failed (exit {exit}): {output}");
+                ConsoleIO.Write($"[NET] outage on for {seconds} s, until {until:HH:mm:ss}Z (restored by blackhole.sh's timer)" +
+                                (settings.DryRun ? " [dry-run]" : ""));
+                break;
+            }
+            default:
+                throw new CommandException(usage);
+        }
     }
 
     private OrderGuard? Guard => connections.Guard;
@@ -432,6 +502,11 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
                                      needs Blackhole:Script). 'off' removes the cut of the flow 'on' was applied to
               conn <c> drop          Abandon the socket without a close handshake (like abort); reconnects on a new flow
               conn pmd2|stomp open|stop  Start / stop the optional connections
+
+            Network (tools/blackhole.sh via sudo, Linux; needs Blackhole:Script):
+              net cut <c,c,…> on|off Cut the flows of several connections at once (one iptables-restore), e.g. net cut pmd,trd on
+              net outage <seconds>   Drop ALL non-loopback traffic (DNS too) for 1-120 s; blackhole.sh restores it by itself.
+                                     The client keeps its sockets: its silence check or a send error ends them
 
             Injection & recording:
               send <c> json <ClientFrame JSON>   Send a hand-built frame, e.g. send pmd json {"subscribe":{}}
