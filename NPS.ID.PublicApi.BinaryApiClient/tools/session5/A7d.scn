@@ -1,0 +1,21 @@
+# Session 5 A7d (R-45): slow consumer with a fixed 64 KiB receive buffer and no deflate, 10 Nordic areas,
+# reading paused for ${pause} s. The runner looks for ws.ended (and when) afterwards. Run with keepGoing=true.
+id: A7d
+title: slow consumer: rcvbuf 65536, deflate off, 10 areas, pause ${pause} s
+exec conn trd hold
+exec conn pmd rcvbuf 65536
+exec conn pmd deflate off
+exec conn pmd close
+wait-for type=connected conn=PMD count=1 timeout=60
+wait-for type=resubscribe.auto count=1 timeout=30 optional=true
+assert events type=resubscribe.auto >= 1
+# 8 and 3 are already subscribed (S5SETUP, resubscribed after the close): add the other 8 Nordic areas.
+exec lvsub 9 10 11 12 13 14 15 16
+wait-for type=local_view conn=PMD count=8 timeout=120
+exec conn pmd pause ${pause}
+sleep ${pauseAndAfter}
+# Back to lvsub 8 3 33 (an automatic resubscribe after a server close would have restored all 11).
+exec lvunsub 9 10 11 12 13 14 15 16
+exec conn pmd rcvbuf 0
+exec conn pmd deflate on
+exec conn trd resume

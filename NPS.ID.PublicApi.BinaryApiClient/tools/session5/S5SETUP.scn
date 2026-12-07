@@ -1,0 +1,17 @@
+# Session 5 setup (R-45): light market-data load plus the TRD subscriptions the order guard needs.
+id: S5SETUP
+title: session 5 subscriptions (csub, dasub, lvsub 8 3 33, oersub, ptsub, resub on)
+exec print off
+exec conn pmd resub on
+exec csub
+wait-for type=contract conn=PMD count=1 timeout=60
+exec dasub
+wait-for type=delivery_area conn=PMD count=1 timeout=30
+exec lvsub 8 3 33
+wait-for type=local_view conn=PMD count=3 timeout=60
+exec cfgsub
+exec oersub
+exec ptsub
+sleep ${settle}
+assert connected pmd
+assert connected trd

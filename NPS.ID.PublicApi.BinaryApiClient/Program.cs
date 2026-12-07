@@ -8,11 +8,15 @@ using NPS.ID.PublicApi.BinaryApiClient.Pmd;
 using NPS.ID.PublicApi.BinaryApiClient.Recording;
 using NPS.ID.PublicApi.BinaryApiClient.Trading;
 
-var config = new ConfigurationBuilder()
+var configBuilder = new ConfigurationBuilder()
     .SetBasePath(AppContext.BaseDirectory)
     .AddJsonFile("appsettings.json", optional: false)
-    .AddJsonFile("appsettings.local.json", optional: true)
-    .Build();
+    .AddJsonFile("appsettings.local.json", optional: true);
+// R-45: an extra settings file (e.g. appsettings.session5.json), read last; unset = as before.
+var extraSettings = Environment.GetEnvironmentVariable("BINARY_API_SETTINGS");
+if (!string.IsNullOrWhiteSpace(extraSettings))
+    configBuilder.AddJsonFile(Path.GetFullPath(extraSettings), optional: false);
+var config = configBuilder.Build();
 
 var settings = config.GetSection("BinaryApi").Get<BinaryApiSettings>()
     ?? throw new InvalidOperationException("Missing 'BinaryApi' section in appsettings.json");

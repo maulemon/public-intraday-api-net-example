@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Summarise a recorded Binary API session folder as a markdown dataflow report.
 
-Usage:  python session_report.py <session-dir> [--conn PMD|TRD|PMD2|STOMP] [--timeline-limit N] [--npq] > report.md
+Usage:  python session_report.py <session-dir> [--conn PMD|TRD|PMD2|STOMP] [--timeline-limit N] [--npq] [--ghost [--ghost-only]] > report.md
 
 Sections: session manifest, connection/flow timeline (lifecycle events, markers, subscribe/unsubscribe,
 connected/error frames), frame statistics, subscription responses (latency to first frame, snapshot burst),
 heartbeat cadence, local view, contracts (lifecycle transitions), consistency checks.
 --npq adds "NPQ facts": the observations behind each Nord Pool question (NP-QUESTIONS.md), computed from this
-session, to set next to NP's e-mail replies. Reads plain, rotated and gzipped files. Standard library only.
+session, to set next to NP's e-mail replies. --ghost adds "Ghost sessions" (NPQ33, R-45): for every ws.drop, abort,
+kill mark and net.cut, the refused logins and the first accepted connect; --ghost-only prints only that section.
+Reads plain, rotated and gzipped files. Standard library only.
 """
 import argparse
 import gzip
@@ -542,15 +544,96 @@ def section_npq(events):
     return out + [""]
 
 
+LOGIN_ONCE = "can login only once"
+KILL_RE = re.compile(r"\bkill\b.*\bat (\S+)")
+
+
+def error_text(e):
+    err = (e.get("frame") or {}).get("error") or {}
+    if isinstance(err, dict):
+        return err.get("message") or ""
+    return ""
+
+
+def ghost_triggers(events):
+    """(time, conn, kind, seq, wsSession) for every event after which a ghost session may block logins."""
+    out = []
+    for e in events:
+        t, d = e["type"], e.get("data") or {}
+        if e["dir"] != "ctl":
+            continue
+        if t == "ws.drop":
+            out.append((e["_t"], e["conn"], "drop" + (" (cut)" if d.get("cut") else ""), e["seq"], e.get("wsSession")))
+        elif t == "client.action" and d.get("action") == "abort":
+            out.append((e["_t"], e["conn"], "abort", e["seq"], e.get("wsSession")))
+        elif t == "net.cut" and d.get("state") == "on":
+            out.append((e["_t"], e["conn"], "cut on", e["seq"], e.get("wsSession")))
+        elif t == "scenario.mark":
+            m = KILL_RE.search(d.get("text") or "")
+            if m:
+                try:
+                    at = parse_ts(m.group(1))
+                except (ValueError, AttributeError):
+                    continue
+                for conn in ("PMD", "TRD"):
+                    out.append((at, conn, "kill", e["seq"], None))
+    return sorted(out, key=lambda x: x[0])
+
+
+def section_ghost(events):
+    """Refused logins ('can login only once') and the first accepted connect after each trigger, per connection."""
+    lines = ["## Ghost sessions (NPQ33)", ""]
+    triggers = ghost_triggers(events)
+    if not triggers:
+        return lines + ["No ws.drop, abort, kill mark or net.cut in this session.", ""]
+    lines += ["| trigger | conn | at | seq | old wsSession | refusals | first refusal | last refusal | first accept (seq) "
+              "| releasedAfterSec lower | upper |",
+              "|---|---|---|---|---|---|---|---|---|---|---|"]
+    logins = [e for e in events if e["dir"] == "in" and e["type"] in ("connected", "error")]
+    for i, (at, conn, kind, seq, ws) in enumerate(triggers):
+        nxt = next((t[0] for t in triggers[i + 1:] if t[1] == conn and t[0] > at and t[2] != "cut on"), None)
+        refused, accept = [], None
+        for e in logins:
+            if e["conn"] != conn or e["_t"] < at or (nxt is not None and e["_t"] >= nxt):
+                continue
+            if e["type"] == "error" and LOGIN_ONCE in error_text(e).lower():
+                refused.append(e)
+            elif e["type"] == "connected":
+                if kind == "cut on" and e.get("wsSession") == ws:
+                    continue
+                accept = e
+                break
+        def rel(x):
+            return f"{(x - at).total_seconds():.1f}"
+        last = refused[-1]["_t"] if refused else None
+        lines.append(
+            f"| {kind} | {conn} | {at:%H:%M:%S}Z | {seq} | {short(ws)} | {len(refused)} | "
+            f"{refused[0]['_t']:%H:%M:%S}Z | " if refused else
+            f"| {kind} | {conn} | {at:%H:%M:%S}Z | {seq} | {short(ws)} | 0 | - | ")
+        lines[-1] += (f"{last:%H:%M:%S}Z | " if last else "- | ")
+        lines[-1] += (f"{accept['_t']:%H:%M:%S}Z ({accept['seq']}) | " if accept else "not in this recording | ")
+        lines[-1] += (f"{rel(last) if last else '0.0'} | {rel(accept['_t'])} |" if accept else f"{rel(last) if last else '-'} | - |")
+    lines += ["", "lower = last refusal after the trigger (0 when none), upper = first accepted `connected`: the ghost was "
+              "released in between. A kill mark covers PMD and TRD; logins before the restarted client's first event are "
+              "not recorded.", ""]
+    return lines
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("session", type=Path)
     ap.add_argument("--conn", choices=["PMD", "TRD", "PMD2", "STOMP"])
     ap.add_argument("--timeline-limit", type=int, default=500)
     ap.add_argument("--npq", action="store_true", help="add the NPQ facts section")
+    ap.add_argument("--ghost", action="store_true", help="add the ghost-session section (NPQ33)")
+    ap.add_argument("--ghost-only", action="store_true", help="print only the ghost-session section")
     a = ap.parse_args()
 
     events = load(a.session, a.conn)
+    if a.ghost_only:
+        sys.stdout.reconfigure(encoding="utf-8")
+        print("\n".join(section_ghost(events)))
+        return
     lines = [f"# Session report: {a.session.name}", "", f"{len(events):,} events", ""]
     lines += section_manifest(a.session)
     lines += section_timeline(events, a.timeline_limit)
@@ -562,6 +645,8 @@ def main():
     lines += section_checks(events)
     if a.npq:
         lines += section_npq(events)
+    if a.ghost:
+        lines += section_ghost(events)
     text = "\n".join(lines)
     # Recordings made before the client redacted itself carry the username (e.g. in error texts).
     manifest = a.session / "session.json"
