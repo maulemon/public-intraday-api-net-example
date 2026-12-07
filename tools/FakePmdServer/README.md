@@ -17,7 +17,7 @@ Subscriptions on PMD: every `ClientFrame` is logged as JSON. `subscribe contract
 
 ```bash
 dotnet build tools/FakePmdServer
-dotnet tools/FakePmdServer/bin/Debug/net10.0/FakePmdServer.dll [--port 5099] [--heartbeat-ms 30000] [--expires-in 3600]     [--ghost-seconds 0] [--ghost-same-session-releases] [--other-user-oer]
+dotnet tools/FakePmdServer/bin/Debug/net10.0/FakePmdServer.dll [--port 5099] [--heartbeat-ms 30000] [--expires-in 3600]     [--ghost-seconds 0] [--ghost-same-session-releases] [--other-user-oer] [--abort-existing pmd,trd]
 ```
 
 It listens on `127.0.0.1` only.
@@ -26,6 +26,7 @@ It listens on `127.0.0.1` only.
 |---|---|---|
 | `--ghost-seconds <n>` | 0 (off) | Ghost sessions, see below |
 | `--ghost-same-session-releases` | off | A login whose path `sessionId` equals the ghost's `sessionId` is accepted and ends the ghost (tests the client's `conn <c> session keep`) |
+| `--abort-existing <pmd,trd>` | none | Endpoints that honour `?abortExisting=true` (R-54), see below; on the others the parameter is ignored |
 | `--other-user-oer` | off | After the first order entry of a TRD session, one more ADDED report for an order of another user (`colleague-user`, its own `client_order_id`, same contract/area/portfolio), to test that a cleanup only touches the client's own orders |
 
 ## Ghost sessions (`--ghost-seconds`)
@@ -38,6 +39,17 @@ Models Nord Pool's "can login only once" after a lost connection (NPQ33), per en
 - Log lines: `ghost start`, `ghost refused`, `ghost released`; each upgrade logs the client's `ip:port`, each end `clean`, `refused` or `no close handshake`. `stats` has a `ghost` block (seconds, refusals, active ghosts).
 
 Ghost mode is off with `n` = 0, and `ctl/ghost/<n>` changes it at runtime (0 clears active ghosts).
+
+## abortExisting (`--abort-existing`, R-54)
+
+Models the documented TRD recovery aid `?abortExisting=true` (and, for tests, the same on PMD, where Nord Pool does not document it):
+
+- On a listed endpoint, a login whose URL carries `abortExisting=true` is **accepted at once**: the endpoint's ghost is released (`ghost released (…, abortExisting by …)`), and every other open session of the user on that endpoint gets an `error` frame `Session disconnected by other session (abortExisting)` (TRD: `code = SESSION_ERROR_CODE_DISCONNECTED_BY_OTHER_SESSION`, `is_fatal = true`) and a 1000 close. The kicked session leaves no ghost.
+- On TRD the `connected` frame then echoes `abort_existing = true` (`false` when asked for on an endpoint that does not honour it; not set when not asked for).
+- On an endpoint that is not listed the parameter is **ignored** (log `abortExisting=true ignored`): the login is checked like any other, so during a ghost it is refused.
+- `ctl/abort-existing/<pmd,trd|none>` changes the list at runtime.
+
+Session 6's fake run uses `--ghost-seconds 60 --abort-existing trd`: G1h-T is released at once, G1h-P shows the "ignored" path.
 
 ## Minimal order flow (TRD)
 
@@ -94,8 +106,9 @@ curl -X POST localhost:5099/ctl/trade/9000001
 | `expires/<seconds>` | `expires_in` of **new** tokens |
 | `ghost/<seconds>` | Ghost sessions on (`n` s) or off (0); see above |
 | `ghost-same-session/on`, `…/off` | Same as `--ghost-same-session-releases` |
+| `abort-existing/<pmd,trd\|none>` | Endpoints that honour `abortExisting=true` (same as `--abort-existing`) |
 | `trade/<orderId>` | One private trade for that order to every private-trade subscriber (test hook for the client's guard) |
 | `other-oer` | One ADDED report of another user to every OER subscriber |
-| `stats` | JSON: SSO requests, upgrades, active sessions, frames received by type, `token_refresh` lines with timestamps, ghost state, orders, modes |
+| `stats` | JSON: SSO requests, upgrades, active sessions, frames received by type, `token_refresh` lines with timestamps, ghost state, orders, modes (incl. `abortExisting`) |
 | `log[/<n>]` | The last n log lines (default 200) |
 | `reset` | Zeroes the counters |

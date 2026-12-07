@@ -53,7 +53,7 @@ Steps 2–6 can also be written once as a scenario script and run with `bapi.sh 
 
 **MUST NOT**
 - **No trading commands** (`order`, `modify`, `deac`, `badorder`, `badmodify`, `trading cleanup|trip`) unless the user explicitly asked. They place **real orders** on the configured environment.
-- **No disruptive commands** unless the scenario the user asked for needs them: `conn … slow`, `conn … pause`, `conn … abort`, `conn … refresh bad|skip`, `conn … cut`, `conn … drop`, `conn … session keep`, `send`, `conn pmd2 open`. They can make the server close the session, and a second session with the same user may affect the first.
+- **No disruptive commands** unless the scenario the user asked for needs them: `conn … slow`, `conn … pause`, `conn … abort`, `conn … refresh bad|skip`, `conn … cut`, `conn … drop`, `conn … session keep`, `conn … abortexisting on|once`, `net cut`, `net outage`, `send`, `conn pmd2 open`. They can make the server close the session, and a second session with the same user may affect the first.
 - **No `exec quit`** unless the user asked. It stops the client for everyone, and you cannot start it again.
 - **Never edit or delete** files in `sessions/`. They are the evidence.
 - **Never assume an interpretation is a rule.** The `check.*` findings are deviations from *assumptions* (see [§8](#8-consistency-checks)). Report them as observations.
@@ -191,7 +191,15 @@ The first `contract` event after cursor 26 was seq 28: **one snapshot frame of 1
 | `conn <c> session keep\|new\|show` | (pmd, pmd2, trd) `keep`: the **next** connect reuses the current session id (the `wsSession` in the URL) once, recorded as `session.reuse`; `new`: cancel that; `show`: the id, the next-connect mode and the socket endpoints (R-41) |
 | `conn <c> cut on\|off` | **Disruptive, Linux only.** Silently drops this connection's TCP flow (its own `local`/`remote` endpoints) with `tools/blackhole.sh` through `sudo -n`: neither side sees anything more of that flow. Needs `Blackhole:Script`; records `net.cut`. `off` removes the cut of the flow `on` was applied to, even after a reconnect (R-44) |
 | `conn <c> drop` | **Disruptive.** Abandons the socket without a close handshake, like `abort`, and records `ws.drop`. After `cut on` the server sees nothing of it (a possible ghost session, NPQ33). Reconnects on a new flow through the back-off (R-44) |
+| `conn <c> abortexisting on\|off\|once\|show` | **Disruptive** (`on`, `once`). (pmd, pmd2, trd) `abortExisting=true` in the connect URL: `on` / `off` override `Pmd:AbortExisting` / `Trading:AbortExisting` for **reconnects**; `once` adds it to the **next connect only**, reconnect or not, then reverts. Every connect that carries it records `session.abort-existing`. Documented by NP for TRD (recovery after an unclean disconnect: it ends the old session), **not** for BPMD. Never use it against a live session of a colleague (R-54) |
 | `conn pmd2\|stomp open` / `stop` | Starts / stops the optional connections. `stomp stop` sends a STOMP `DISCONNECT` with receipt first |
+
+**Network** (`tools/blackhole.sh` through `sudo -n`, Linux, `Blackhole:Script`; R-53)
+
+| Command | Effect |
+|---|---|
+| `net cut <c,c,…> on\|off` | **Disruptive, Linux only.** Cuts the TCP flows of several connections at the same instant (one `blackhole.sh on-many` call = one `iptables-restore`), e.g. `net cut pmd,trd on`. Records `net.cut` with `conns` and `flows`. `off` removes the flows `on` cut (each connection remembers its flow, so `conn <c> drop` shows `cut: true` and `conn <c> cut off` also works) |
+| `net outage <seconds>` | **Disruptive, Linux only.** Drops **all** non-loopback traffic, DNS included, for 1–120 s (`blackhole.sh outage on --auto-off <s>`; a root-side timer restores it even if the client or the runner dies). Records `net.outage` `state:"on"`. The client does **not** abort its sockets: they end only by its silence check or a failed send, as in a real outage. The end of the outage is not visible to the client; `blackhole.sh status` shows it |
 
 **Injection and recording**
 
@@ -286,7 +294,7 @@ Every event (in `events` replies and in the `.ndjson` files) has these fields:
 
 | `type` | `data` highlights |
 |---|---|
-| `scenario.mark` | `text`. Written by `exec mark` and `run` |
+| `scenario.mark` | `text`. Written by `exec mark` and `run`. The session 6 runner also writes `probe.schedule {conn, schedule, scaledMs, repeat}` and `probe.budget-wait {conn, last20s, last20m, budget20s, budget20m}` marks (R-55) |
 | `control.request` | `id`, `request`. Every bapi request you make (provenance) |
 | `control.started` | the control folder path |
 | `sso.request` / `sso.token` / `sso.error` | `reason` (connect, refresh, manual-refresh), `durationMs`, `expiresIn`, `validTo`, JWT `claims`. The token itself is never stored |
@@ -294,14 +302,16 @@ Every event (in `events` replies and in the `.ndjson` files) has these fields:
 | `ws.connecting` | `attempt`, `isReconnect`, `url`, request headers, deflate offer (`null` = off), requested `receiveBufferBytes` (`null` = OS default) |
 | `ws.open` / `ws.handshake-failed` | `httpStatus`, `responseHeaders`, `durationMs`, effective `receiveBufferBytes` (as the OS reports it), the socket's `localEndPoint` / `remoteEndPoint` (`ip:port`, R-41; also `local` / `remote` per connection in `status`); on failure an `error` |
 | `session.reuse` | `conn`, `wsSession`: this connect reuses the previous session id (`conn <c> session keep`, R-41) |
-| `net.cut` | `conn`, `wsSession`, `local`, `remote`, `state` (`on` \| `off`), `exit`, `output` of `blackhole.sh` (R-44) |
+| `net.cut` | `conn <c> cut`: `conn`, `wsSession`, `local`, `remote`, `state` (`on` \| `off`), `exit`, `output` of `blackhole.sh` (R-44). `net cut` (conn `ALL`, R-53): `conns`, `flows` (`conn`, `wsSession`, `local`, `remote` each), `state`, `exit`, `output` |
+| `net.outage` | conn `ALL`: `state` (`on`), `seconds`, `until`, `exit`, `output` (`net outage`, R-53). The session 6 runner writes the end as a scenario mark `net.outage {"state":"off",…}` |
+| `session.abort-existing` | `conn`, `wsSession`, `mode` (`once` \| `on` \| `setting`): this connect's URL carries `abortExisting=true` (R-54). TRD's answer is in the `connected` frame: `frame.connected.abortExisting` |
 | `ws.drop` | `conn`, `wsSession`, `local`, `remote`, `cut` (whether a cut was on): `conn <c> drop`. The back-off then shows `reason` `drop` (R-44) |
 | `guard.order-allowed` / `guard.order-refused` | conn `ALL`. `cmd` (`order` \| `modify` \| `badorder` …), `market`, `area`, `contract`, `side`, `price`, `qty`, `expireMin`, `bestBid`, `bestAsk`, `rule` (`ok`, or the refusing rule: `tripped` `test-host` `not-ours` `market-area` `portfolio` `contract-state` `lead-time` `quantity` `tif` `expire` `book-unknown` `distance` `self-cross` `limit-active` `limit-entries` `limit-modifies` `bad-request`), `detail`, `orderId` (modify) (R-42) |
 | `guard.cleanup` / `guard.tripped` | cleanup: `trigger` (`command`, `scenario <ID>`, `quit`, `ctrl-c`, `sigterm`, `trip`), `deactivated`, `stillActive` (order ids); trip: `reason` (R-42) |
 | `send.start` | `bytes`, `messageType`. Recorded before sending a frame of 64 KiB or more; the `out` frame follows when the send completes |
 | `ws.close-sent` / `ws.close` | `initiator` (client or server), `status`, `statusName`, `description` |
 | `ws.ended` | `endedBy`, `state`, `closeStatus`, `connectedForMs` |
-| `ws.error` / `reconnect.wait` / `connection.stopped` | the exception; the back-off: `delayMs`, `nextAttempt`, and (R-32) `attempt` (consecutive failed attempts), `maxAttempts`, `reason` (`handshake-failed` \| `server-close` \| `abort` \| `error` \| `silence`), `capped` (delay hit `MaxDelayMs`), `textRule` (`throttled` \| `login-once` \| null: a configured minimum delay applied because of the server text); the final attempt count |
+| `ws.error` / `reconnect.wait` / `connection.stopped` | the exception; the back-off: `delayMs`, `nextAttempt`, and (R-32) `attempt` (consecutive failed attempts), `maxAttempts`, `reason` (`handshake-failed` \| `server-close` \| `abort` \| `error` \| `silence`), `capped` (delay hit `MaxDelayMs`), `textRule` (`throttled` \| `login-once` \| null: a configured minimum delay applied because of the server text; TRD also `disconnected-by-other-session` \| `disconnected-by-operator` from the error code, R-54: these reconnect at the normal delay); the final attempt count |
 | `connection.given-up` | `attempts`, `maxAttempts`, `lastReason`, `lastCloseStatus`, `lastCloseDescription`, `lastError`, `sinceFirstFailureMs`. The connection is then held (`connection.held`) until `conn <c> resume` (R-32) |
 | `logins.warning` | `last20s`, `last20m`, `byConn`. Recorded once each time the login counter crosses `LoginWarn20s` / `LoginWarn20m` (conn `ALL`). A login = an HTTP 101 upgrade on PMD, PMD2 or TRD, or one STOMP `CONNECT` sent. Record-only: logins are never blocked. The counts are in `status` `logins` (R-32) |
 | `resubscribe.auto` | Just before the automatic (or manual) resubscribe frames are sent: `conn`, `wsSession`, `previousWsSession`, `items` (e.g. `["contracts","deliveryAreas","localView:[8,3,9]"]`), `trigger` (`reconnect` \| `resume` \| `manual`); STOMP adds `idMap` (old → new `sub-N`) (R-31) |
@@ -508,9 +518,9 @@ Keep observations (what the data shows) separate from interpretation (what it pr
   - **`BINARY_API_SETTINGS`** (environment variable, R-45): path of one more settings file, read **after** `appsettings.local.json` (it wins). Unset = as before. `tools/session5.sh` uses it for `appsettings.session5.json`.
   - `Recording`: `Directory`; `MemoryCapacity` (20,000 events); `IncludeRaw`; `Redact` (default on: `companyUsers` → count, username → `<username>`, in the recording and in control replies); `RotateMinutes` (60; 0 = one file per connection); `CompressClosedSegments` (gzip closed segments, default off); `CompactDeltas` (store deltas as `raw` only, default off; roughly halves the size); `IndexInterval`.
   - `Guards`: `AutoPrintOffFramesPerSecond` (50), `MinFreeDiskMb` (5,120: `guard.disk-low` hourly), `CriticalFreeDiskMb` (1,024: `raw` recording off), `ChecksSnapshotMinutes` (60).
-  - `Pmd:PrintFrames`, `Pmd:SecondConnection` (open PMD2 at startup), `Pmd:ReceiveBufferBytes` (fixed `SO_RCVBUF` for PMD and PMD2, 0 = OS default), `Pmd:Deflate` (default true). The last two can be changed at runtime with `conn <c> rcvbuf` / `deflate`.
+  - `Pmd:PrintFrames`, `Pmd:SecondConnection` (open PMD2 at startup), `Pmd:ReceiveBufferBytes` (fixed `SO_RCVBUF` for PMD and PMD2, 0 = OS default), `Pmd:Deflate` (default true). The last two can be changed at runtime with `conn <c> rcvbuf` / `deflate`. `Pmd:AbortExisting` (default false, R-54): `abortExisting=true` on PMD/PMD2 reconnects (not documented for BPMD); runtime `conn <c> abortexisting`.
   - `Stomp`: `Enabled` (connect at startup), `Host` (SockJS base URL, `wss://` or `ws://`), `Version` (`v1`), `HeartbeatOutgoingMs`, `SsoUrl` (empty = the BPMD one).
-  - `Trading:AutoHibe` and `Trading:AbortExisting`.
+  - `Trading:AutoHibe` and `Trading:AbortExisting` (on reconnects; runtime `conn trd abortexisting on|off|once`, R-54).
   - `Trading:Guard` (R-42, `Enabled` false = no checks, behaviour unchanged): `RequireTestHost` (true: refuse unless the Trading host contains `.test.`), `Allowed` (`[{"Market":"LOCAL","Area":33}, …]`), `Portfolios` (empty = refuse all), `MinLeadHours` (per market, e.g. `{"LOCAL":12,"XBID":3}`), `MaxQuantity`, `MinDistancePercent` (20) / `MinDistanceAbs` (50) (buy ≤ best ask − max(%, abs), sell ≥ best bid + max(%, abs)), `EmptyBookMaxBuy` / `EmptyBookMinSell` (bounds when the opposite side is empty), `AllowedTif` (e.g. `["GTD"]`), `MaxExpireMinutes` (60), `MaxActiveOrders`, `MaxEntriesPerRun`, `MaxModifiesPerRun`. Prices and quantities are in the API's units (prices in cents). Session 5 values: `appsettings.session5.example.json`.
   - `Blackhole` (R-44): `Script` (path of `blackhole.sh`, or the root-owned copy; empty = `conn <c> cut` disabled), `Sudo` (true: run it as `sudo -n <script>`), `DryRun` (false; true passes `--dry-run`, nothing changes).
   - `Reconnect` (R-32): reconnect back-off. Keys, all optional, defaults = the old behaviour: `InitialDelayMs` (1000), `MaxDelayMs` (30000), `ResetAfterMs` (60000: a connection open this long resets the delay and the attempt counter), `MaxAttempts` (0 = never give up; otherwise `connection.given-up` and the connection is held until `conn <c> resume`), `JitterPercent` (0; ± random share of each delay, 0–50), `ThrottledDelayMs` (0 = off; minimum next delay after a "Login Throttling limit reached" text), `LoginOnceDelayMs` (0 = off; same for "can login only once"), `LoginWarn20s` (8) and `LoginWarn20m` (18) (login counter warnings, global only, record-only). `Pmd:Reconnect` (PMD and PMD2), `Trading:Reconnect` and `Stomp:Reconnect` override the global values key by key. Runtime: `conn <c> backoff`.
@@ -577,3 +587,32 @@ tools/session5.sh stop                                              # control/ST
 - A failed step is recorded and the run moves on. Probing respects the login budget: at `logins.last20m` ≥ 16 the connection is held until the count is below 12 (`S5_LOGIN_HOLD` / `S5_LOGIN_RESUME`).
 - **Kill switch:** creating `control/STOP` (what `stop` does) trips the order guard within 5 s: our orders are deactivated and every further order is refused. The runner then skips the remaining steps and runs `S5END`.
 - G1b kills the client with `kill -9` and restarts it: the steps after it record into a **new** session directory; the summary lists both.
+
+---
+
+## 14. Unattended session 6 (humans)
+
+`tools/session6.sh` runs session 6 (PLAN-session-6, R-57) like `session5.sh`: it builds and starts the client detached in **WSL2 / Linux**, runs the steps, keeps a state file and resumes. Both runners share `tools/session-lib.sh` (log, state, `x`, `mark`, `zz`, `start_client`, `watch_login`, `run_scn`, `order_cycle`, `g1_cut`, `run_step`) and `tools/session5/s5lib.py`.
+
+**Setup delta since session 5** (otherwise as §13):
+
+1. **Re-copy the root-owned `blackhole.sh`** (R-53 added `on-many`, `off-many`, `outage`): the same `sudo install …` line as in §13 step 3. The sudoers entry stays. Check: `sudo -n /usr/local/sbin/bapi-blackhole.sh status` ends with `outage: off`.
+2. The reference client (S6PRE P4 builds it only to check it; a failure does not stop the run): .NET 8 runtime and the NuGet package, see §13 step 5.
+3. Settings: copy `appsettings.session6.example.json` to `~/bapi-session6/appsettings.session6.json` and fill in the portfolio ids (GB LOCAL area 33; NO1 XBID area **8**). S6PRE refuses an XBID area other than 8 and `AbortExisting: true` anywhere.
+
+**Run and stop:**
+
+```bash
+cd ~/src/public-intraday-api-net-example/NPS.ID.PublicApi.BinaryApiClient
+tools/session6.sh run --fake --time-scale 0.05                       # optional dry run first (~20 min, ~/bapi-session6-fake)
+nohup tools/session6.sh run > ~/bapi-session6/session6.out 2>&1 &    # walk away
+tools/session6.sh status                                             # steps so far, client, logins, blackhole.sh status
+tools/session6.sh stop                                               # control/STOP: guard trips, cleanup, S6END
+```
+
+- `run [--from <ID>] [--skip <ID,…>] [--new] [--fake] [--time-scale <x>] [--no-build]`; `S6_DIR` (default `~/bapi-session6`). `--skip G1f,G1f2` or `--skip G1h-T,G1h-P` if a decision (D-S6-2, D-S6-3) is vetoed.
+- Steps (PLAN-session-6 §3): `S6PRE` (P1–P6; only its failure stops the run; P6 = one `conn stomp open`: accepted → it stays open for LOC3, refused → the text is recorded), `S6SETUP` (`tools/session6/S6SETUP.scn`: `csub`, `dasub`, `lvsub 8 33`, `cfgsub`, `oersub`, `ptsub`, `resub on`), `LOC3` (only after P6 accepted: STOMP `streaming/contracts` + `streaming/localview/33`, the guarded GB LOCAL order cycle, our order ids as `I<n>` in the STOMP local view, `conn stomp stop` → receipt), `G1a-1…3` / `G1e-1…3` (cut the PMD / TRD flow, 60 s, drop; probe `15000;repeat`; after 10 min hold, final probe at +20 min), `G1g` (`net cut pmd,trd on`, 60 s, both dropped; `60000;repeat`, 25 min), `G1f` (`net outage 20`, `S6_OUTAGE_S`; the sockets are left alone; `60000;repeat`, 25 min; a socket that never ends within 3 min after the restore counts as "survived"), `G1f2` (only when G1f or G1g took > 8 min: the longer one again with `180000,300000;repeat`, 30 min), `G1h-T` / `G1h-P` (cut, 60 s, `conn <c> abortexisting once`, drop: the first reconnect carries `abortExisting=true`; then `15000;repeat`, 10 min), `S6END` (`trading cleanup`, `conn stomp stop`, `blackhole.sh clear` and an empty `status`, `quit`).
+- Before every G1 step the runner waits until PMD and TRD are connected with unchanged sessions for 2 min. After every cut or outage step, and on any exit of the runner, it runs `blackhole.sh clear`. It never starts an outage longer than 60 s. Past 4 h it skips G1f2, G1e-3 and G1a-3 (whichever is still ahead).
+- Probing (R-55): `probe_schedule <conn> "<ms>[,<ms>…][;repeat]"` before the trigger, then `s5lib.py probe-watch`, which sets the delay of each next attempt with `conn <c> backoff initial=max=loginonce=<ms> jitter=0`, holds at the cap, runs the final probe, and holds while `logins.last20s` ≥ 8 or `last20m` ≥ 600 (`S6_BUDGET_20S` / `S6_BUDGET_20M`, mark `probe.budget-wait`). The saved back-off is put back after each step.
+- Outputs in the last session directory: `session6-summary.md` (steps with the probe results per connection, the ghost table with min / median / max per scenario, guard events, evidence commands), `ghost-table.csv`, `session6.log`, `session6.state.json`; copies in `D:\TestFolder\binary-api-session6\` (`S6_COPY_DIR`).
+- `--fake`: FakePmdServer with `--ghost-seconds 60 --abort-existing trd` (PMD ignores `abortExisting`, to show that path) and FakeStompServer; G1f is simulated by `net cut` of both flows plus drops (loopback cannot be outaged); time scale applies to waits and caps (caps at least 90 s, above the fake's 60 s ghost), not to the 4 h limit.
