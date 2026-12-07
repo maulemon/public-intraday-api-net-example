@@ -3,7 +3,7 @@
 
     s5lib.py state <stateFile> init|show|get <key>|set <key> <json>|step <ID> <status> [key=json-or-text ...]
     s5lib.py setting <settingsFile> <dotted.path>            e.g. BinaryApi.Trading.Guard.Portfolios.0
-    s5lib.py fake-settings <out> <s5dir> <blackholeScript> <scale>
+    s5lib.py fake-settings <out> <s5dir> <blackholeScript> <scale> [xbidArea]
     s5lib.py json '<python expression on d>'                 stdin: JSON
     s5lib.py scale <seconds> <scale> [min]                   integer seconds, at least min (default 1)
     s5lib.py pick-contract <LOCAL|XBID> <area> <leadHours>   stdin: contracts array; prints the id or nothing
@@ -12,7 +12,7 @@
     s5lib.py since <iso> <iso>                               seconds between two timestamps
     s5lib.py our-order <contractId>                         stdin: orders array; latest ACTI order not of a colleague
     s5lib.py probe-batch                                     stdin: events reply; prints JSON {cursor, refusals, ...}
-    s5lib.py summary <stateFile> <reportScript> <out.md>
+    s5lib.py summary <stateFile> <reportScript> <out.md> [<title>] [<ghost-table.csv>]
     s5lib.py ref-receipts <recordingDir>                     the reference client's DISCONNECT receipts (client.stopped)
     s5lib.py probe-arm <bapi.sh> <saveDir> <conn> <schedule> <scale> <minMs>     before a trigger (R-55)
     s5lib.py probe-watch <bapi.sh> <stopFile> conns=… after=… trigger=… schedule=… maxProbeSec=… [...]   (R-55)
@@ -141,13 +141,14 @@ def cmd_setting(args):
 
 def cmd_fake_settings(args):
     out, s5dir, blackhole, scale = args[0], args[1], args[2], float(args[3])
+    xbid_area = int(args[4]) if len(args) > 4 else 3  # session 5: 3 (FI); session 6: 8 (NO1, R-49)
     settings = {"BinaryApi": {
         "Pmd": {"Host": "ws://127.0.0.1:5099/api/v2/{0}", "PrintFrames": False, "AutoResubscribe": True},
         "Trading": {
             "Host": "ws://127.0.0.1:5099/trd/api/v2/{0}",
             "Guard": {
                 "Enabled": True, "RequireTestHost": False,
-                "Allowed": [{"Market": "LOCAL", "Area": 33}, {"Market": "XBID", "Area": 3}],
+                "Allowed": [{"Market": "LOCAL", "Area": 33}, {"Market": "XBID", "Area": xbid_area}],
                 "Portfolios": ["FAKE-PF"], "MinLeadHours": {"LOCAL": 12, "XBID": 3},
                 "MaxQuantity": 1000, "MinDistancePercent": 20, "MinDistanceAbs": 50,
                 "EmptyBookMaxBuy": 10, "EmptyBookMinSell": 50000, "AllowedTif": ["GTD"], "MaxExpireMinutes": 60,
@@ -561,9 +562,12 @@ def guard_events(session_dir):
 
 
 def cmd_summary(args):
-    state_path, report_script, out = args
+    state_path, report_script, out = args[:3]
+    title = args[3] if len(args) > 3 else "Session 5 summary"
+    csv_out = Path(args[4]) if len(args) > 4 else None
+    csv_lines = []
     d = load_state(state_path)
-    lines = ["# Session 5 summary", "",
+    lines = [f"# {title}", "",
              f"State file: `{state_path}`  mode: {d.get('mode', '-')}  time scale: {d.get('timeScale', 1)}  "
              f"written {now_iso()[:19]}Z", "",
              "## Steps", "", "| step | outcome | start | end | seq range | key numbers |", "|---|---|---|---|---|---|"]
@@ -579,8 +583,13 @@ def cmd_summary(args):
         lines.append(f"### `{sd}`")
         lines.append("")
         try:
-            r = subprocess.run([sys.executable, "-I", report_script, sd, "--ghost-only"], capture_output=True, text=True,
-                               encoding="utf-8", timeout=600)
+            part = Path(out).with_name(f"ghost-{Path(sd).name}.csv.tmp")
+            cmd = [sys.executable, "-I", report_script, sd, "--ghost-only"] + (["--ghost-csv", str(part)] if csv_out else [])
+            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=600)
+            if csv_out and part.exists():
+                rows = part.read_text(encoding="utf-8").splitlines()
+                csv_lines += rows if not csv_lines else rows[1:]  # one header
+                part.unlink()
             body = r.stdout.strip().splitlines()
             lines += [l for l in body if not l.startswith("## ")] if r.returncode == 0 else [f"(report failed: {r.stderr[-300:]})"]
         except (OSError, subprocess.SubprocessError) as ex:
@@ -596,7 +605,7 @@ def cmd_summary(args):
     lines += ["", "## Evidence to extract", "", "```bash"]
     here = Path(report_script).parent
     for sid, s in d["steps"].items():
-        if s.get("status") in ("ran", "failed") and not sid.endswith(("PRE", "END")):
+        if s.get("status") in ("ran", "failed") and not sid.endswith(("PRE", "END", "SETUP")):
             sd = s.get("sessionDir") or (d.get("sessionDirs") or ["<session>"])[-1]
             # R-51: the extractor writes <outDir>/<ID>/ itself
             lines.append(f"python3 {here / 'extract_evidence.py'} '{sd}' evidence {sid} --mark")
@@ -604,6 +613,9 @@ def cmd_summary(args):
     o8 = d.get("o8Recording")
     if o8:
         lines += [f"O8 STOMP reference client recording: `{o8}`", ""]
+    if csv_out:
+        csv_out.write_text("\n".join(csv_lines) + ("\n" if csv_lines else ""), encoding="utf-8")
+        lines += [f"Ghost rows as CSV: `{csv_out}`", ""]
     text = "\n".join(lines)
     Path(out).write_text(text, encoding="utf-8")
     print(out)

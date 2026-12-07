@@ -1,0 +1,18 @@
+# Session 6 setup (R-57, PLAN-session-6 §2): light market-data load so resubscribes stay small, plus the TRD
+# subscriptions the order guard needs (LOC3). PMD resubscribes by itself after every G1 reconnect.
+id: S6SETUP
+title: session 6 subscriptions (csub, dasub, lvsub 8 33, cfgsub, oersub, ptsub, resub on)
+exec print off
+exec conn pmd resub on
+exec csub
+wait-for type=contract conn=PMD count=1 timeout=60
+exec dasub
+wait-for type=delivery_area conn=PMD count=1 timeout=30
+exec lvsub 8 33
+wait-for type=local_view conn=PMD count=2 timeout=60
+exec cfgsub
+exec oersub
+exec ptsub
+sleep ${settle}
+assert connected pmd
+assert connected trd
