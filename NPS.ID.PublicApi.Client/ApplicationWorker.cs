@@ -11,6 +11,7 @@ using Nordpool.ID.PublicApi.v1.Statistic;
 using Nordpool.ID.PublicApi.v1.Throttling;
 using NPS.ID.PublicApi.Client.Connection.Clients;
 using NPS.ID.PublicApi.Client.Connection.Enums;
+using NPS.ID.PublicApi.Client.Connection.Options;
 using NPS.ID.PublicApi.Client.Connection.Storage;
 using NPS.ID.PublicApi.Client.Connection.Subscriptions;
 using NPS.ID.PublicApi.Client.Connection.Subscriptions.Helpers;
@@ -23,6 +24,7 @@ public class ApplicationWorker
 {
     private readonly ILogger<ApplicationWorker> _logger;
     private readonly DemoOptions _demoOptions;
+    private readonly EndpointsOptions _endpointsOptions;
 
     private readonly JsonSerializerOptions _settings = new()
     {
@@ -49,10 +51,12 @@ public class ApplicationWorker
         ILogger<ApplicationWorker> logger,
         IOptions<CredentialsOptions> credentialsOptions,
         IOptions<DemoOptions> demoOptions,
+        IOptions<EndpointsOptions> endpointsOptions,
         StompClientFactory clientFactory)
     {
         _logger = logger;
         _demoOptions = demoOptions.Value;
+        _endpointsOptions = endpointsOptions.Value;
         _cancellationTokenSource = new CancellationTokenSource();
         _clientFactory = clientFactory;
         _subscribeRequestBuilder = SubscribeRequestBuilder.CreateBuilder(credentialsOptions.Value.UserName, Version);
@@ -67,79 +71,115 @@ public class ApplicationWorker
 
     public async Task RunAsync()
     {
-        var marketDataClient = await
-            _clientFactory.CreateAsync(WebSocketClientTarget.MARKET_DATA, _clientId, _cancellationTokenSource.Token);
-        var tradingClient = await
-            _clientFactory.CreateAsync(WebSocketClientTarget.TRADING, _clientId, _cancellationTokenSource.Token);
+        var useMarketData = _endpointsOptions.MarketData?.Enabled == true;
+        var useTrading = _endpointsOptions.Trading?.Enabled == true;
+        if (!useMarketData && !useTrading)
+        {
+            _logger.LogError("Both Endpoints:MarketData:Enabled and Endpoints:Trading:Enabled are false. Enable at least one.");
+            return;
+        }
+
+        var marketDataClient = useMarketData
+            ? await _clientFactory.CreateAsync(WebSocketClientTarget.MARKET_DATA, _clientId, _cancellationTokenSource.Token)
+            : null;
+        var tradingClient = useTrading
+            ? await _clientFactory.CreateAsync(WebSocketClientTarget.TRADING, _clientId, _cancellationTokenSource.Token)
+            : null;
 
         // Set clients disconnection behaviour while closing app with CTRL + C keys
         _cancellationTokenSource.Token
             .Register(() =>
             {
-                var marketDataClientDisconnectionTask = marketDataClient.DisconnectAsync(CancellationToken.None);
-                var tradingClientDisconnectionTask = tradingClient.DisconnectAsync(CancellationToken.None);
-                Task.WaitAll(marketDataClientDisconnectionTask, tradingClientDisconnectionTask);
+                var disconnectionTasks = new[] { marketDataClient, tradingClient }
+                    .Where(client => client is not null)
+                    .Select(client => client!.DisconnectAsync(CancellationToken.None))
+                    .ToArray();
+                Task.WaitAll(disconnectionTasks);
             });
-        
+
         // Delivery areas
-        await SubscribeDeliveryAreasAsync(marketDataClient, _cancellationTokenSource.Token);
+        if (marketDataClient is not null)
+            await SubscribeDeliveryAreasAsync(marketDataClient, _cancellationTokenSource.Token);
 
-        // Configurations 
-        await SubscribeConfigurationsAsync(tradingClient, _cancellationTokenSource.Token);
-        
-        // Order execution report
-        await SubscribeOrderExecutionReportAsync(tradingClient,
-            PublishingMode.STREAMING,
-            _cancellationTokenSource.Token);
-        
-        // Contracts
-        await SubscribeContractsAsync(marketDataClient, PublishingMode.CONFLATED,
-            _cancellationTokenSource.Token);
+        if (tradingClient is not null)
+        {
+            // Configurations 
+            await SubscribeConfigurationsAsync(tradingClient, _cancellationTokenSource.Token);
 
-        // Local views 
-        await SubscribeLocalViewsAsync(marketDataClient, PublishingMode.STREAMING,
-            _cancellationTokenSource.Token);
-        
+            // Order execution report
+            await SubscribeOrderExecutionReportAsync(tradingClient,
+                PublishingMode.STREAMING,
+                _cancellationTokenSource.Token);
+        }
+
+        if (marketDataClient is not null)
+        {
+            // Contracts
+            await SubscribeContractsAsync(marketDataClient, PublishingMode.CONFLATED,
+                _cancellationTokenSource.Token);
+
+            // Local views 
+            await SubscribeLocalViewsAsync(marketDataClient, PublishingMode.STREAMING,
+                _cancellationTokenSource.Token);
+        }
+
         // Private trades
-        await SubscribePrivateTradesAsync(tradingClient, PublishingMode.STREAMING,
-            _cancellationTokenSource.Token);
-        
-        // Tickers 
-        await SubscribeTickersAsync(marketDataClient, PublishingMode.CONFLATED,
-            _cancellationTokenSource.Token);
-        
-        // MyTickers 
-        await SubscribeMyTickersAsync(marketDataClient, PublishingMode.CONFLATED,
-            _cancellationTokenSource.Token);
-        
-        // Public statistics 
-        await SubscribePublicStatisticsAsync(marketDataClient, PublishingMode.CONFLATED,
-            _cancellationTokenSource.Token);
+        if (tradingClient is not null)
+            await SubscribePrivateTradesAsync(tradingClient, PublishingMode.STREAMING,
+                _cancellationTokenSource.Token);
+
+        if (marketDataClient is not null)
+        {
+            // Tickers 
+            await SubscribeTickersAsync(marketDataClient, PublishingMode.CONFLATED,
+                _cancellationTokenSource.Token);
+
+            // MyTickers 
+            await SubscribeMyTickersAsync(marketDataClient, PublishingMode.CONFLATED,
+                _cancellationTokenSource.Token);
+
+            // Public statistics 
+            await SubscribePublicStatisticsAsync(marketDataClient, PublishingMode.CONFLATED,
+                _cancellationTokenSource.Token);
+        }
 
         // Company throttling limits
-        await SubscribeCompanyThrottlingLimitsAsync(tradingClient,
-            PublishingMode.CONFLATED,
-            _cancellationTokenSource.Token);
+        if (tradingClient is not null)
+            await SubscribeCompanyThrottlingLimitsAsync(tradingClient,
+                PublishingMode.CONFLATED,
+                _cancellationTokenSource.Token);
 
-        // Capacities 
-        await SubscribeCapacitiesAsync(marketDataClient, PublishingMode.CONFLATED,
-            _cancellationTokenSource.Token);
-        // AtcCapacities 
-        await SubscribeAtcCapacitiesAsync(marketDataClient, PublishingMode.CONFLATED,
-            _cancellationTokenSource.Token);
-
-        if (_demoOptions.SendOrders)
+        if (marketDataClient is not null)
         {
-            // Order
+            // Capacities 
+            await SubscribeCapacitiesAsync(marketDataClient, PublishingMode.CONFLATED,
+                _cancellationTokenSource.Token);
+            // AtcCapacities 
+            await SubscribeAtcCapacitiesAsync(marketDataClient, PublishingMode.CONFLATED,
+                _cancellationTokenSource.Token);
+        }
+
+        if (!_demoOptions.SendOrders)
+        {
+            _logger.LogInformation("Demo orders disabled (Demo:SendOrders=false)");
+        }
+        else if (tradingClient is null || marketDataClient is null)
+        {
+            // Example orders need contracts (market data) and configuration (trading)
+            _logger.LogWarning("Demo:SendOrders=true but market data or trading is disabled. Demo orders skipped.");
+        }
+        else
+        {
+            // Order 
             // We wait some time in hope to get some example contracts and configurations that are needed for preparing example order request
             Thread.Sleep(5000);
-            await SendOrderEntryRequestAsync(tradingClient,
+            await SendOrderEntryRequestAsync(tradingClient, 
                 _cancellationTokenSource.Token);
             // Wait before order modification
             Thread.Sleep(5000);
             await SendOrderModificationRequestAsync(tradingClient,
                 _cancellationTokenSource.Token);
-
+            
             // Wait before invalid order request
             Thread.Sleep(5000);
             await SendInvalidOrderEntryRequestAsync(tradingClient,
@@ -148,10 +188,6 @@ public class ApplicationWorker
             Thread.Sleep(5000);
             await SendInvalidOrderModificationRequestAsync(tradingClient,
                 _cancellationTokenSource.Token);
-        }
-        else
-        {
-            _logger.LogInformation("Demo orders disabled (Demo:SendOrders=false)");
         }
 
         _cancellationTokenSource.Token.WaitHandle.WaitOne();
