@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Summarise a recorded Binary API session folder as a markdown dataflow report.
 
-Usage:  python session_report.py <session-dir> [--conn PMD|TRD|PMD2|STOMP] [--timeline-limit N] [--npq] [--ghost [--ghost-only]] > report.md
+Usage:  python session_report.py <session-dir> [--conn PMD|TRD|PMD2|STOMP] [--timeline-limit N] [--npq] [--ghost [--ghost-only]]
+        [--ghost-csv ghost-table.csv] > report.md
 
 Sections: session manifest, connection/flow timeline (lifecycle events, markers, subscribe/unsubscribe,
 connected/error frames), frame statistics, subscription responses (latency to first frame, snapshot burst),
 heartbeat cadence, local view, contracts (lifecycle transitions), consistency checks.
 --npq adds "NPQ facts": the observations behind each Nord Pool question (NP-QUESTIONS.md), computed from this
-session, to set next to NP's e-mail replies. --ghost adds "Ghost sessions" (NPQ33, R-45): for every ws.drop, abort,
-kill mark and net.cut, the refused logins and the first accepted connect; --ghost-only prints only that section.
+session, to set next to NP's e-mail replies. --ghost adds "Ghost sessions" (NPQ33, R-45, R-56): for every ws.drop, abort,
+kill mark, net.cut (one or several flows), net.outage and session.abort-existing, per connection the refused logins
+(time, text, code), the attempts and probe gaps, the first accepted connect, the release bounds and the gap before
+acceptance, plus min/median/max per scenario ID; --ghost-only prints only that section; --ghost-csv <file> writes
+the rows as CSV.
 Reads plain, rotated and gzipped files. Standard library only.
 """
 import argparse
@@ -555,6 +559,15 @@ def error_text(e):
     return ""
 
 
+MARK_START_RE = re.compile(r"^(\S+) start\b")
+MARK_END_RE = re.compile(r"^(\S+) end\b")
+REP_RE = re.compile(r"^(.*)-(\d+)$")
+
+# Triggers that end the window of the previous trigger of the same connection; 'cut on' and 'abortExisting' do not
+# (the probes after a cut start with the drop; an abortExisting connect is part of the probing after a drop).
+WINDOW_ENDING = ("drop", "abort", "kill", "outage")
+
+
 def ghost_triggers(events):
     """(time, conn, kind, seq, wsSession) for every event after which a ghost session may block logins."""
     out = []
@@ -567,7 +580,17 @@ def ghost_triggers(events):
         elif t == "client.action" and d.get("action") == "abort":
             out.append((e["_t"], e["conn"], "abort", e["seq"], e.get("wsSession")))
         elif t == "net.cut" and d.get("state") == "on":
-            out.append((e["_t"], e["conn"], "cut on", e["seq"], e.get("wsSession")))
+            if d.get("flows"):  # net cut <conn,conn> on (R-53): one row per flow
+                kind = "cut on (" + "+".join(c.lower() for c in d.get("conns") or []) + ")"
+                for f in d["flows"]:
+                    out.append((e["_t"], f.get("conn"), kind, e["seq"], f.get("wsSession")))
+            else:
+                out.append((e["_t"], e["conn"], "cut on", e["seq"], e.get("wsSession")))
+        elif t == "net.outage" and d.get("state") == "on":
+            for conn in ("PMD", "TRD"):
+                out.append((e["_t"], conn, f"outage {d.get('seconds')} s", e["seq"], None))
+        elif t == "session.abort-existing":
+            out.append((e["_t"], e["conn"], f"abortExisting ({d.get('mode')})", e["seq"], e.get("wsSession")))
         elif t == "scenario.mark":
             m = KILL_RE.search(d.get("text") or "")
             if m:
@@ -580,42 +603,154 @@ def ghost_triggers(events):
     return sorted(out, key=lambda x: x[0])
 
 
-def section_ghost(events):
-    """Refused logins ('can login only once') and the first accepted connect after each trigger, per connection."""
-    lines = ["## Ghost sessions (NPQ33)", ""]
+def scenario_of(events):
+    """seq -> the scenario ID whose '<ID> start' … '<ID> end' marks enclose it (a function)."""
+    spans, open_ = [], {}
+    for e in events:
+        if e["type"] != "scenario.mark":
+            continue
+        text = (e.get("data") or {}).get("text") or ""
+        if m := MARK_START_RE.match(text):
+            open_[m.group(1)] = e["seq"]
+        elif (m := MARK_END_RE.match(text)) and m.group(1) in open_:
+            spans.append((open_.pop(m.group(1)), e["seq"], m.group(1)))
+    spans += [(a, float("inf"), sid) for sid, a in open_.items()]
+
+    def find(seq):
+        inside = [sp for sp in spans if sp[0] <= seq <= sp[1]]
+        return max(inside)[2] if inside else ""
+    return find
+
+
+def ghost_rows(events):
+    """One dict per trigger and connection: refusals, attempts, probe gaps, first accept, released bounds (R-56)."""
     triggers = ghost_triggers(events)
-    if not triggers:
-        return lines + ["No ws.drop, abort, kill mark or net.cut in this session.", ""]
-    lines += ["| trigger | conn | at | seq | old wsSession | refusals | first refusal | last refusal | first accept (seq) "
-              "| releasedAfterSec lower | upper |",
-              "|---|---|---|---|---|---|---|---|---|---|---|"]
-    logins = [e for e in events if e["dir"] == "in" and e["type"] in ("connected", "error")]
+    scenario = scenario_of(events)
+    relevant = [e for e in events if (e["dir"] == "in" and e["type"] in ("connected", "error"))
+                or (e["dir"] == "ctl" and e["type"] in ("ws.connecting", "ws.ended"))]
+    rows = []
     for i, (at, conn, kind, seq, ws) in enumerate(triggers):
-        nxt = next((t[0] for t in triggers[i + 1:] if t[1] == conn and t[0] > at and t[2] != "cut on"), None)
-        refused, accept = [], None
-        for e in logins:
+        nxt = next((t[0] for t in triggers[i + 1:] if t[1] == conn and t[0] > at and t[2].startswith(WINDOW_ENDING)), None)
+        refused, attempts, accept, ended = [], [], None, False
+        for e in relevant:
             if e["conn"] != conn or e["_t"] < at or (nxt is not None and e["_t"] >= nxt):
                 continue
-            if e["type"] == "error" and LOGIN_ONCE in error_text(e).lower():
+            if e["type"] == "ws.connecting":
+                attempts.append(e["_t"])
+            elif e["type"] == "ws.ended":
+                ended = True
+            elif e["type"] == "error" and LOGIN_ONCE in error_text(e).lower():
                 refused.append(e)
             elif e["type"] == "connected":
-                if kind == "cut on" and e.get("wsSession") == ws:
+                if e.get("wsSession") == ws and kind.startswith("cut on"):
                     continue
                 accept = e
                 break
-        def rel(x):
-            return f"{(x - at).total_seconds():.1f}"
         last = refused[-1]["_t"] if refused else None
-        lines.append(
-            f"| {kind} | {conn} | {at:%H:%M:%S}Z | {seq} | {short(ws)} | {len(refused)} | "
-            f"{refused[0]['_t']:%H:%M:%S}Z | " if refused else
-            f"| {kind} | {conn} | {at:%H:%M:%S}Z | {seq} | {short(ws)} | 0 | - | ")
-        lines[-1] += (f"{last:%H:%M:%S}Z | " if last else "- | ")
-        lines[-1] += (f"{accept['_t']:%H:%M:%S}Z ({accept['seq']}) | " if accept else "not in this recording | ")
-        lines[-1] += (f"{rel(last) if last else '0.0'} | {rel(accept['_t'])} |" if accept else f"{rel(last) if last else '-'} | - |")
+        before = [a for a in attempts if accept is None or a <= accept["_t"]]
+        note = ""
+        if accept is None and not refused and not attempts and kind.startswith("outage"):
+            note = "socket kept (no reconnect)" if not ended else "socket ended, no attempt"
+        sid = scenario(seq)
+        rep = REP_RE.match(sid)
+        rows.append({
+            "scenario": sid, "scenarioBase": rep.group(1) if rep else sid, "trigger": kind, "conn": conn,
+            "at": at, "seq": seq, "oldWsSession": short(ws) if ws else "-",
+            "refusals": len(refused),
+            "refusalTimes": [r["_t"] for r in refused],
+            "refusalTexts": sorted({error_text(r)[:120] for r in refused}),
+            "refusalCodes": sorted({str(((r.get("frame") or {}).get("error") or {}).get("code") or "") for r in refused} - {""}),
+            "firstRefusal": refused[0]["_t"] if refused else None, "lastRefusal": last,
+            "attempts": len(before),
+            "probeGapsSec": [round((b - a).total_seconds(), 1) for a, b in zip(before, before[1:])],
+            "accept": accept["_t"] if accept else None, "acceptSeq": accept["seq"] if accept else None,
+            "releasedAfterSecLower": round((last - at).total_seconds(), 1) if last else (0.0 if accept else None),
+            "releasedAfterSecUpper": round((accept["_t"] - at).total_seconds(), 1) if accept else None,
+            # H2: the gap between the last refused attempt and the accepted one
+            "gapBeforeAcceptSec": round((before[-1] - before[-2]).total_seconds(), 1) if accept and refused and len(before) >= 2 else None,
+            "note": note,
+        })
+    return rows
+
+
+def _t(x):
+    return f"{x:%H:%M:%S}Z" if x else "-"
+
+
+def _n(x):
+    return "-" if x is None else f"{x:.1f}"
+
+
+def ghost_stats(rows):
+    """min / median / max of the release bounds per scenario (repetitions folded: G1a-1…3 -> G1a), trigger and conn."""
+    groups = defaultdict(list)
+    for r in rows:
+        if r["trigger"].startswith("cut on"):
+            continue
+        groups[(r["scenarioBase"] or "-", r["trigger"].split(" (")[0], r["conn"])].append(r)
+    out = []
+    for (sid, kind, conn), rs in sorted(groups.items()):
+        def mmm(key):
+            v = [r[key] for r in rs if r[key] is not None]
+            return (min(v), statistics.median(v), max(v)) if v else (None, None, None)
+        out.append((sid, kind, conn, len(rs), sum(1 for r in rs if r["accept"]), mmm("releasedAfterSecLower"),
+                    mmm("releasedAfterSecUpper"), mmm("gapBeforeAcceptSec")))
+    return out
+
+
+GHOST_CSV_FIELDS = ["scenario", "trigger", "conn", "at", "seq", "oldWsSession", "refusals", "firstRefusal", "lastRefusal",
+                    "refusalTexts", "refusalCodes", "attempts", "probeGapsSec", "accept", "acceptSeq",
+                    "releasedAfterSecLower", "releasedAfterSecUpper", "gapBeforeAcceptSec", "note"]
+
+
+def write_ghost_csv(rows, path, session_name=""):
+    import csv
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["session"] + GHOST_CSV_FIELDS)
+        for r in rows:
+            vals = []
+            for k in GHOST_CSV_FIELDS:
+                v = r[k]
+                if isinstance(v, datetime):
+                    v = v.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+                elif isinstance(v, list):
+                    v = ";".join(str(x) for x in v)
+                vals.append("" if v is None else v)
+            w.writerow([session_name] + vals)
+
+
+def section_ghost(events):
+    """Refused logins ('can login only once') and the first accepted connect after each trigger, per connection."""
+    lines = ["## Ghost sessions (NPQ33)", ""]
+    rows = ghost_rows(events)
+    if not rows:
+        return lines + ["No ws.drop, abort, kill mark, net.cut, net.outage or session.abort-existing in this session.", ""]
+    lines += ["| scenario | trigger | conn | at | seq | old wsSession | refusals | first refusal | last refusal | attempts "
+              "| probe gaps s | first accept (seq) | releasedAfterSec lower | upper | gap before accept s | refusal text / code |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        gaps = r["probeGapsSec"]
+        gap_text = ", ".join(f"{g:g}" for g in gaps[:8]) + (f" … ({len(gaps)})" if len(gaps) > 8 else "") if gaps else "-"
+        acc = f"{_t(r['accept'])} ({r['acceptSeq']})" if r["accept"] else (r["note"] or "not in this recording")
+        texts = "; ".join(r["refusalTexts"] + r["refusalCodes"]).replace("|", "/") or "-"
+        lines.append(f"| {r['scenario'] or '-'} | {r['trigger']} | {r['conn']} | {_t(r['at'])} | {r['seq']} | {r['oldWsSession']} "
+                     f"| {r['refusals']} | {_t(r['firstRefusal'])} | {_t(r['lastRefusal'])} | {r['attempts']} | {gap_text} "
+                     f"| {acc} | {_n(r['releasedAfterSecLower'])} | {_n(r['releasedAfterSecUpper'])} "
+                     f"| {_n(r['gapBeforeAcceptSec'])} | {texts} |")
     lines += ["", "lower = last refusal after the trigger (0 when none), upper = first accepted `connected`: the ghost was "
-              "released in between. A kill mark covers PMD and TRD; logins before the restarted client's first event are "
-              "not recorded.", ""]
+              "released in between. gap before accept = time between the last refused attempt and the accepted one "
+              "(hypothesis H2). A kill mark and an outage cover PMD and TRD; logins before the restarted client's first "
+              "event are not recorded.", ""]
+    stats = ghost_stats(rows)
+    if stats:
+        lines += ["### Per scenario (repetitions folded)", "",
+                  "| scenario | trigger | conn | rows | accepted | lower min / median / max | upper min / median / max "
+                  "| gap before accept min / median / max |", "|---|---|---|---|---|---|---|---|"]
+        for sid, kind, conn, n, acc, lo, up, gap in stats:
+            lines.append(f"| {sid} | {kind} | {conn} | {n} | {acc} | {' / '.join(_n(v) for v in lo)} "
+                         f"| {' / '.join(_n(v) for v in up)} | {' / '.join(_n(v) for v in gap)} |")
+        lines.append("")
     return lines
 
 
@@ -627,9 +762,12 @@ def main():
     ap.add_argument("--npq", action="store_true", help="add the NPQ facts section")
     ap.add_argument("--ghost", action="store_true", help="add the ghost-session section (NPQ33)")
     ap.add_argument("--ghost-only", action="store_true", help="print only the ghost-session section")
+    ap.add_argument("--ghost-csv", type=Path, help="also write the ghost rows as CSV to this file (R-56)")
     a = ap.parse_args()
 
     events = load(a.session, a.conn)
+    if a.ghost_csv:
+        write_ghost_csv(ghost_rows(events), a.ghost_csv, a.session.name)
     if a.ghost_only:
         sys.stdout.reconfigure(encoding="utf-8")
         print("\n".join(section_ghost(events)))
