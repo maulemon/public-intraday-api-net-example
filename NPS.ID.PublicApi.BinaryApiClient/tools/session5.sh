@@ -10,7 +10,8 @@
 # The state file ($S5_DIR/session5.state.json) lets a new 'run' resume at the next step; '--new' starts over.
 #
 # Environment:
-#   S5_DIR             working folder: control/, state, logs, client copy (default $HOME/bapi-session5)
+#   S5_DIR             working folder: control/, state, logs, client copy (default $HOME/bapi-session5;
+#                      with --fake $HOME/bapi-session5-fake). status/stop of a fake run: S5_DIR=~/bapi-session5-fake
 #   S5_SETTINGS        settings file read last by the client (default $S5_DIR/appsettings.session5.json);
 #                      passed as BINARY_API_SETTINGS. Not used with --fake.
 #   S5_LOGIN_HOLD/RESUME  login budget: hold probing at logins.last20m >= HOLD, resume below RESUME (16/12)
@@ -23,7 +24,8 @@ set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJ="$(cd "$HERE/.." && pwd)"
 REPO="$(cd "$PROJ/.." && pwd)"
-S5_DIR="${S5_DIR:-$HOME/bapi-session5}"
+# --fake gets its own folder by default, so a dry run never leaves state for the real run to resume.
+case " $* " in *" --fake "*) S5_DIR="${S5_DIR:-$HOME/bapi-session5-fake}" ;; *) S5_DIR="${S5_DIR:-$HOME/bapi-session5}" ;; esac
 PY="$(command -v python3 || command -v python)"
 STATE="$S5_DIR/session5.state.json"
 CONTROL="$S5_DIR/control"

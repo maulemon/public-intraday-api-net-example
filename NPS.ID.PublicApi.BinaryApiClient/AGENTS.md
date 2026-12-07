@@ -557,7 +557,7 @@ Keep observations (what the data shows) separate from interpretation (what it pr
    ```
 4. Settings: copy `appsettings.session5.example.json` to `~/bapi-session5/appsettings.session5.json` and put the **portfolio ids** (GB LOCAL area 33, NO1 XBID area 3) into `Trading:Guard:Portfolios`. Credentials: in the client's `appsettings.local.json` (copied into the build) or in this file. `Blackhole:Script` = `/usr/local/sbin/bapi-blackhole.sh`. The runner passes the file as `BINARY_API_SETTINGS`, so it wins over `appsettings.local.json`.
 5. O8 runs the STOMP reference client (`NPS.ID.PublicApi.Client`) read-only with its own `appsettings.local.json`. That file is read **after** the command line, so it must not set `Demo:SendOrders`, `Demo:TradingSubscriptions` or `Endpoints:…:Enabled`. The runner checks the client's `session.json` and stops it at once if it runs with anything else than `throttlingLimits` and no demo orders.
-6. Try it offline first: `tools/session5.sh run --fake --time-scale 0.05` (builds the fake servers, uses a copy of the client **without** `appsettings.local.json`, about 10 minutes).
+6. Try it offline first: `tools/session5.sh run --fake --time-scale 0.05` (builds the fake servers, uses a copy of the client **without** `appsettings.local.json`, about 10 minutes). It works in `~/bapi-session5-fake`, so its state never mixes with the real run's.
 
 **Run and stop:**
 
