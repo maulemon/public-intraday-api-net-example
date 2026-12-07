@@ -14,12 +14,16 @@
     s5lib.py probe-batch                                     stdin: events reply; prints JSON {cursor, refusals, ...}
     s5lib.py summary <stateFile> <reportScript> <out.md>
     s5lib.py ref-receipts <recordingDir>                     the reference client's DISCONNECT receipts (client.stopped)
+    s5lib.py probe-arm <bapi.sh> <saveDir> <conn> <schedule> <scale> <minMs>     before a trigger (R-55)
+    s5lib.py probe-watch <bapi.sh> <stopFile> conns=… after=… trigger=… schedule=… maxProbeSec=… [...]   (R-55)
+    s5lib.py probe-restore <bapi.sh> <saveDir> <conn>        the back-off saved by probe-arm
 """
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -268,6 +272,265 @@ def cmd_probe_batch(args):
     print(json.dumps(out))
 
 
+# --------------------------------------------------------------------------- probe schedules (R-55)
+
+STATUS_KEY = {"PMD": "pmd", "PMD2": "pmd2", "TRD": "trading", "STOMP": "stomp"}
+
+
+def bapi(script, *args):
+    """Runs bapi.sh; returns the parsed JSON reply (or {} when there is none)."""
+    r = subprocess.run(["bash", script, *args], capture_output=True, text=True, encoding="utf-8", timeout=120)
+    try:
+        return json.loads(r.stdout) if r.stdout.strip() else {}
+    except ValueError:
+        return {}
+
+
+def parse_schedule(text, scale, min_ms):
+    """'15000;repeat' / '60000,60000,120000,300000;repeat' -> ([ms...], repeat), scaled, at least min_ms each."""
+    body, _, rep = text.partition(";")
+    values = [int(v) for v in body.split(",") if v.strip()]
+    if not values or any(v <= 0 for v in values) or rep not in ("", "repeat"):
+        sys.exit(f"bad probe schedule '{text}' (expected <ms>[,<ms>...][;repeat])")
+    return [max(int(min_ms), int(v * scale)) for v in values], rep == "repeat"
+
+
+def schedule_at(values, repeat, k):
+    """Delay before attempt k+1 (k = 0 for the first attempt after the trigger); None when the schedule is used up."""
+    if k < len(values):
+        return values[k]
+    return values[-1] if repeat else None
+
+
+def set_backoff(script, conn, ms):
+    return bapi(script, "exec", "conn", conn.lower(), "backoff", f"initial={ms}", f"max={ms}", f"loginonce={ms}", "jitter=0")
+
+
+def mark(script, text):
+    bapi(script, "exec", "mark", text)
+
+
+def cmd_probe_arm(args):
+    """probe-arm <bapi.sh> <saveDir> <conn> <schedule> <scale> <minMs>: saves the conn's back-off (once), sets the first
+    delay of the schedule and records the mark 'probe.schedule {conn, schedule}'. Run it before the trigger."""
+    script, save_dir, conn, sched, scale, min_ms = args[0], Path(args[1]), args[2].upper(), args[3], float(args[4]), int(args[5])
+    values, repeat = parse_schedule(sched, scale, min_ms)
+    saved = save_dir / f"backoff-saved-{conn.lower()}.json"
+    if not saved.exists():
+        hooks = (bapi(script, "status").get(STATUS_KEY[conn]) or {}).get("hooks") or {}
+        if hooks.get("backoff"):
+            saved.write_text(json.dumps(hooks["backoff"]), encoding="utf-8")
+    set_backoff(script, conn, values[0])
+    mark(script, "probe.schedule " + json.dumps({"conn": conn, "schedule": sched, "scaledMs": values, "repeat": repeat},
+                                                separators=(",", ":")))
+
+
+def cmd_probe_restore(args):
+    """probe-restore <bapi.sh> <saveDir> <conn>: puts back the back-off saved by probe-arm."""
+    script, save_dir, conn = args[0], Path(args[1]), args[2].upper()
+    saved = save_dir / f"backoff-saved-{conn.lower()}.json"
+    if saved.exists():
+        b = json.loads(saved.read_text(encoding="utf-8"))
+        bapi(script, "exec", "conn", conn.lower(), "backoff", f"initial={b['initialDelayMs']}", f"max={b['maxDelayMs']}",
+             f"loginonce={b['loginOnceDelayMs']}", f"jitter={b['jitterPercent']}")
+        saved.unlink()
+
+
+class ProbeWatch:
+    """State of one probe-watch run (see cmd_probe_watch)."""
+
+    def __init__(self, script, stop_file, o):
+        self.script, self.stop_file = script, Path(stop_file)
+        self.conns = [c.upper() for c in o["conns"].split(",")]
+        self.cursor = int(o.get("after", 0))
+        self.trigger = parse_ts(o["trigger"])
+        self.values, self.repeat = parse_schedule(o["schedule"], float(o.get("scale", 1)), int(o.get("minMs", 5000)))
+        self.max_probe = float(o["maxProbeSec"])
+        self.final_probe = float(o["finalProbeSec"]) if o.get("finalProbeSec") else None
+        self.b20s, self.b20m = int(o.get("budget20s", 8)), int(o.get("budget20m", 600))
+        self.survive = float(o["surviveSec"]) if o.get("surviveSec") else None
+        self.survive_from = parse_ts(o["survivedFrom"]) if o.get("survivedFrom") else self.trigger
+        self.r = {c: {"refusals": 0, "refusalTimes": [], "refusalTexts": [], "attempts": [], "waits": 0,
+                      "accepted": None, "acceptSeq": None, "acceptSession": None, "otherErrors": [], "budgetWaits": 0,
+                      "held": None, "finalProbe": None, "survived": False, "ended": False, "scheduleEnded": False}
+                  for c in self.conns}
+        self.done = set()
+        self.budget_held = set()
+        self.capped = False
+        self.final_running = False
+
+    def exec(self, *words):
+        return bapi(self.script, "exec", *words)
+
+    def hold(self, c):
+        self.exec("conn", c.lower(), "hold")
+        self.r[c]["held"] = now_iso()
+
+    def since_trigger(self):
+        return (datetime.now(timezone.utc) - self.trigger).total_seconds()
+
+    def open_conns(self):
+        return [c for c in self.conns if c not in self.done]
+
+    # ---- one loop step each
+    def caps(self):
+        """False when the watch ends here (cap reached, no final probe)."""
+        if not self.capped and self.since_trigger() >= self.max_probe:
+            self.capped = True
+            for c in self.open_conns():
+                self.hold(c)
+            if self.final_probe is None:
+                return False
+        if self.capped and self.final_probe is not None and not self.final_running \
+                and self.since_trigger() >= self.final_probe:
+            self.final_running = True
+            for c in self.open_conns():
+                set_backoff(self.script, c, max(self.values) * 4)  # one attempt before the evaluation
+                self.exec("conn", c.lower(), "resume")
+                self.r[c]["finalProbe"] = {"resumed": now_iso(), "outcome": None}
+        return True
+
+    def budget(self):
+        logins = bapi(self.script, "status").get("logins") or {}
+        n20s, n20m = int(logins.get("last20s", 0)), int(logins.get("last20m", 0))
+        if n20s >= self.b20s or n20m >= self.b20m:
+            held_by_cap = self.capped and not self.final_running
+            for c in self.open_conns():
+                if c in self.budget_held or held_by_cap:
+                    continue
+                self.exec("conn", c.lower(), "hold")
+                self.budget_held.add(c)
+                self.r[c]["budgetWaits"] += 1
+                mark(self.script, "probe.budget-wait " + json.dumps(
+                    {"conn": c, "last20s": n20s, "last20m": n20m, "budget20s": self.b20s, "budget20m": self.b20m},
+                    separators=(",", ":")))
+        elif self.budget_held:
+            for c in sorted(self.budget_held):
+                set_backoff(self.script, c, schedule_at(self.values, self.repeat, self.r[c]["waits"]) or self.values[-1])
+                self.exec("conn", c.lower(), "resume")
+            self.budget_held.clear()
+
+    def on_wait(self, c):
+        x = self.r[c]
+        x["waits"] += 1
+        if self.capped:
+            return
+        ms = schedule_at(self.values, self.repeat, x["waits"])
+        if ms is None:
+            x["scheduleEnded"] = True
+            self.hold(c)
+            self.done.add(c)
+        else:
+            set_backoff(self.script, c, ms)
+
+    def on_error(self, c, e):
+        x = self.r[c]
+        err = (e.get("frame") or {}).get("error") or {}
+        if not isinstance(err, dict):
+            err = {}
+        text = err.get("message", "")
+        if LOGIN_ONCE not in text.lower():
+            x["otherErrors"].append(f"{e['ts'][11:19]} {text[:100]} {err.get('code', '')}".strip())
+            return
+        x["refusals"] += 1
+        x["refusalTimes"].append(e["ts"])
+        if text[:160] not in x["refusalTexts"]:
+            x["refusalTexts"].append(text[:160])
+        if x["finalProbe"] and x["finalProbe"]["outcome"] is None:
+            x["finalProbe"].update(outcome="refused", at=e["ts"], seq=e["seq"])
+            self.done.add(c)
+
+    def on_connected(self, c, e):
+        x = self.r[c]
+        x["accepted"], x["acceptSeq"], x["acceptSession"] = e["ts"], e["seq"], e.get("wsSession")
+        if x["finalProbe"] and x["finalProbe"]["outcome"] is None:
+            x["finalProbe"].update(outcome="accepted", at=e["ts"], seq=e["seq"])
+        self.done.add(c)
+
+    def events(self):
+        d = bapi(self.script, "events", f"after={self.cursor}", "conn=" + ",".join(self.conns),
+                 "type=connected,error,ws.connecting,ws.ended,reconnect.wait", "limit=1000", "wait=5")
+        if not d:
+            time.sleep(2)
+            return
+        for e in d.get("events", []):
+            c = e.get("conn")
+            if c not in self.r or c in self.done:
+                continue
+            typ, inbound = e["type"], e.get("dir") == "in"
+            if typ == "ws.connecting":
+                self.r[c]["attempts"].append(e["ts"])
+            elif typ == "ws.ended":
+                self.r[c]["ended"] = True
+            elif typ == "reconnect.wait":
+                self.on_wait(c)
+            elif typ == "error" and inbound:
+                self.on_error(c, e)
+            elif typ == "connected" and inbound:
+                self.on_connected(c, e)
+        self.cursor = d.get("cursor", self.cursor)
+
+    def survival(self):
+        if self.survive is None or (datetime.now(timezone.utc) - self.survive_from).total_seconds() < self.survive:
+            return
+        for c in self.open_conns():
+            if not self.r[c]["ended"] and not self.r[c]["attempts"]:
+                self.r[c]["survived"] = True
+                self.done.add(c)
+
+    def run(self):
+        while self.open_conns():
+            if self.stop_file.exists():
+                for c in self.conns:
+                    self.r[c]["stopped"] = True
+                break
+            if not self.caps():
+                break
+            self.budget()
+            self.events()
+            self.survival()
+        for c in sorted(self.budget_held):
+            self.exec("conn", c.lower(), "resume")
+        return {"cursor": self.cursor, "capped": self.capped, "conns": {c: self.result(c) for c in self.conns}}
+
+    def result(self, c):
+        x = dict(self.r[c])
+        times = [parse_ts(a) for a in x["attempts"]]
+        refusals = x.pop("refusalTimes")
+        x["attempts"] = len(times)
+        x["probeGapsSec"] = [round((b - a).total_seconds(), 1) for a, b in zip(times, times[1:])]
+        x["firstRefusal"] = refusals[0] if refusals else None
+        x["lastRefusal"] = last = refusals[-1] if refusals else None
+        if last:
+            x["releasedAfterSecLower"] = round((parse_ts(last) - self.trigger).total_seconds(), 1)
+        if x["accepted"]:
+            acc = parse_ts(x["accepted"])
+            x["releasedAfterSecUpper"] = round((acc - self.trigger).total_seconds(), 1)
+            # H2: the gap between the last refused attempt and the accepted one
+            before = [a for a in times if a < acc]
+            x["gapBeforeAcceptSec"] = round((before[-1] - before[-2]).total_seconds(), 1) if last and len(before) >= 2 else None
+        return x
+
+
+def cmd_probe_watch(args):
+    """probe-watch <bapi.sh> <stopFile> key=value...: follows the client's reconnect attempts (they are the probes) for
+    one or more connections after a trigger, until each is accepted or the caps are reached. Prints JSON per conn.
+
+    conns=pmd,trd after=<cursor> trigger=<iso> schedule=<sched> scale=<f> minMs=<ms> maxProbeSec=<s>
+    [finalProbeSec=<s from the trigger>] [budget20s=8] [budget20m=600] [surviveSec=<s>] [survivedFrom=<iso>]
+
+    - After every reconnect.wait the delay of the NEXT attempt is set (the client computes a delay the moment the
+      previous attempt ends, so it must be set one wait ahead). A schedule without ';repeat' that is used up holds.
+    - Login budget (D-S6-4): at logins.last20s >= budget20s or last20m >= budget20m the connections are held, the mark
+      'probe.budget-wait {...}' is written, and they are resumed once both counts are below.
+    - maxProbeSec after the trigger: still refused connections are held ('conn <c> hold'). finalProbeSec: one more
+      attempt ('conn <c> resume' with a long delay), its outcome is recorded; the connection is then left reconnecting.
+    - surviveSec (G1f): a connection whose socket never ended within surviveSec after survivedFrom is 'survived'.
+    """
+    options = {k: v for k, _, v in (a.partition("=") for a in args[2:])}
+    print(json.dumps(ProbeWatch(args[0], args[1], options).run()))
+
+
 def cmd_ref_receipts(args):
     """R-47: the reference client's client.stopped event (its DISCONNECT receipts per connection), as JSON, or ''."""
     found = None
@@ -355,6 +618,7 @@ def main():
         "scale": cmd_scale, "pick-contract": cmd_pick_contract, "our-order": cmd_our_order, "buy-price": cmd_buy_price,
         "pick-portfolio": cmd_pick_portfolio, "since": cmd_since,
         "probe-batch": cmd_probe_batch, "summary": cmd_summary, "ref-receipts": cmd_ref_receipts,
+        "probe-arm": cmd_probe_arm, "probe-restore": cmd_probe_restore, "probe-watch": cmd_probe_watch,
     }[cmd](args)
 
 
