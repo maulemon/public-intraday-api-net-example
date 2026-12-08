@@ -1012,6 +1012,25 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// </summary>
     protected async Task HandleConnectedAsync(CancellationToken ct)
     {
+        await ResubscribeOnReconnectAsync(ct);
+
+        // P4: startup commands, after the resubscribe, off the receive loop (a command waits for this loop's frames).
+        if (Startup is { } startup)
+        {
+            var wsSession = _wsSession;
+            _ = Task.Run(async () =>
+            {
+                try { await startup.OnConnectedAsync(wsSession, ct); }
+                catch (Exception ex) { LogError("STARTUP", $"startup commands failed: {ex.Message}"); }
+            }, CancellationToken.None);
+        }
+    }
+
+    /// <summary>P4: this connection's startup lines (see <see cref="StartupRunner"/>). Set only on PMD and STOMP, and only when configured.</summary>
+    public StartupRunner? Startup { get; set; }
+
+    private async Task ResubscribeOnReconnectAsync(CancellationToken ct)
+    {
         var resumed = _resumedPending;
         _resumedPending = false;
         if (!SupportsResubscribe || _sessionCount <= 1) return;

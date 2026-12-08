@@ -25,6 +25,7 @@ Type on stdin, or `POST /ctl/<command>` (GET works too):
 | Command | Effect |
 |---|---|
 | `error` | STOMP `ERROR` (`message:Error: API User fake-user can login only once. Disconnecting`) on every open connection, then close |
+| `reject/on` / `reject/off` | `on`: every new `CONNECT` gets that same `ERROR` and a close (a refused login); open connections are untouched. `off`: logins are accepted again. Also `POST /ctl/reject/on` |
 | `oer` | pushes one execution report on every execution-report subscription (`orderId` `I1234567`, user `fake-user`) |
 | `oer-other` | same, plus a row of another user (`colleague-user`, free text `colleague secret text`) |
 | `trade` | pushes one private trade with an own leg and a `colleague-user` leg |

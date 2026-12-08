@@ -11,7 +11,11 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Cli;
 /// <param name="Quit">True when the command asked the application to exit.</param>
 /// <param name="Output">Console lines produced while the command ran (not including later server responses).</param>
 /// <param name="Sent">Frames sent by the command; use their requestId / seq to find the server's responses.</param>
-public sealed record CommandResult(bool Ok, bool Quit, string? Error, IReadOnlyList<string> Output, IReadOnlyList<SentFrame> Sent);
+public sealed record CommandResult(bool Ok, bool Quit, string? Error, IReadOnlyList<string> Output, IReadOnlyList<SentFrame> Sent)
+{
+    /// <summary>Internal, not part of any reply: the command skipped part of its work (e.g. a <c>stomp sub</c> topic while not connected).</summary>
+    public bool Incomplete { get; init; }
+}
 
 /// <summary>
 /// Parses and executes command lines against the connections. Shared by the interactive console, the file-based
@@ -40,7 +44,7 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
         try
         {
             var quit = !await DispatchAsync(command, args, ct);
-            return new CommandResult(true, quit, null, capture.Lines, capture.Sent);
+            return new CommandResult(true, quit, null, capture.Lines, capture.Sent) { Incomplete = capture.Incomplete };
         }
         catch (CommandException ex)
         {
@@ -354,9 +358,16 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
         switch (args.FirstOrDefault()?.ToLowerInvariant())
         {
             case "sub" when args.Length >= 2:
+            {
                 foreach (var topic in args[1..])
-                    ConsoleIO.Write($"[STOMP] [SUB        ] {topic} -> {await stomp.SubscribeAsync(topic, ct)}");
+                {
+                    var (ok, text) = await stomp.SubscribeAsync(topic, ct);
+                    ConsoleIO.Write($"[STOMP] [SUB        ] {topic} -> {text}");
+                    // Per topic, internal only: the reply stays as before; a startup run fails the line.
+                    if (!ok && CommandCapture.Current is { } capture) capture.Incomplete = true;
+                }
                 break;
+            }
             case "unsub" when args.Length == 2:
                 ConsoleIO.Write($"[STOMP] [UNSUB      ] {await stomp.UnsubscribeAsync(args[1], ct)}");
                 break;

@@ -278,19 +278,28 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
     public string Destination(string topic) =>
         topic.StartsWith('/') ? topic : $"/user/{settings.StompUsername}/{settings.Stomp.Version}/{topic.Trim('/')}";
 
-    public async Task<string> SubscribeAsync(string topic, CancellationToken ct)
+    /// <summary>
+    /// Subscribes to a topic. A destination already active on this socket is not subscribed twice (P4: a startup retry after
+    /// an automatic resubscribe); <paramref name="ok"/> is false only when nothing could be sent.
+    /// </summary>
+    public async Task<(bool ok, string text)> SubscribeAsync(string topic, CancellationToken ct)
     {
-        if (!StompConnected) return "not connected (STOMP CONNECTED not received yet)";
-        var id = $"sub-{Interlocked.Increment(ref _nextId)}";
+        if (!StompConnected) return (false, "not connected (STOMP CONNECTED not received yet)");
         var destination = Destination(topic);
-        if (!await SendStompAsync("SUBSCRIBE", [("destination", destination), ("id", id)], null, null, ct)) return "not connected";
+        lock (_lock)
+        {
+            var active = _subscriptions.FirstOrDefault(s => s.Value == destination).Key;
+            if (active is not null) return (true, $"already subscribed ({active})");
+        }
+        var id = $"sub-{Interlocked.Increment(ref _nextId)}";
+        if (!await SendStompAsync("SUBSCRIBE", [("destination", destination), ("id", id)], null, null, ct)) return (false, "not connected");
         lock (_lock)
         {
             _subscriptions[id] = destination;
             if (!_desired.Contains(destination)) _desired.Add(destination);
         }
         Log("SUB", $"{id} {Recorder.Redactor.Scrub(destination)}");
-        return id;
+        return (true, id);
     }
 
     public async Task<string> UnsubscribeAsync(string idOrTopic, CancellationToken ct)

@@ -31,6 +31,8 @@ public class BinaryApiSettings
             errors.Add($"BinaryApi:Environment must be MemberTest or Production, not '{Environment}'");
         if (production && Trading.Enabled)
             errors.Add("Trading must be disabled in Production (set BinaryApi:Trading:Enabled=false)");
+        errors.AddRange(Connection.StartupLines.Validate("BinaryApi:Pmd:StartupCommands", Pmd.StartupCommands, stomp: false));
+        errors.AddRange(Connection.StartupLines.Validate("BinaryApi:Stomp:StartupCommands", Stomp.StartupCommands, stomp: true));
         return errors;
     }
 
@@ -215,6 +217,12 @@ public class StompSettings
     /// <summary>After a reconnect, subscribe to the topics the operator had subscribed to (R-31). Off by default.</summary>
     public bool AutoResubscribe { get; set; }
 
+    /// <summary>
+    /// Console lines (<c>stomp sub …</c> only) run on the first <c>CONNECTED</c> this process sees, again on the next one
+    /// until a run has every line ok, never after that (<see cref="AutoResubscribe"/> covers later reconnects). Empty = none.
+    /// </summary>
+    public string[] StartupCommands { get; set; } = [];
+
     /// <summary>Reconnect back-off override for STOMP (R-32).</summary>
     public ReconnectSettings Reconnect { get; set; } = new();
 }
@@ -243,6 +251,12 @@ public class PmdSettings
     /// its own set; R-31). Off by default: the client then sends nothing after a reconnect. Runtime: <c>conn &lt;c&gt; resub on|off</c>.
     /// </summary>
     public bool AutoResubscribe { get; set; }
+
+    /// <summary>
+    /// Console lines (<c>csub dasub lvsub tsub pssub h2hsub atcsub</c> only) run on the first <c>connected</c> frame of PMD
+    /// this process sees, again on the next one until a run has every line ok, never after that. Not PMD2. Empty = none.
+    /// </summary>
+    public string[] StartupCommands { get; set; } = [];
 
     /// <summary>Reconnect back-off override for PMD and PMD2 (R-32).</summary>
     public ReconnectSettings Reconnect { get; set; } = new();

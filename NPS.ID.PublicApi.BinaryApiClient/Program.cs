@@ -64,6 +64,8 @@ using var sigterm = orderGuard is { Enabled: true } sigtermGuard
 if (orderGuard is { Enabled: true })
     Console.WriteLine($"Order guard:  ON (Trading:Guard) — portfolios {settings.Trading.Guard.Portfolios.Count}, allowed {string.Join(", ", settings.Trading.Guard.Allowed.Select(a => $"{a.Market}/{a.Area}"))}");
 var processor = new CommandProcessor(connections, recorder);
+if (settings.Pmd.StartupCommands.Length > 0) pmd.Startup = NewStartup(pmd, settings.Pmd.StartupCommands, stomp: false); // P4: PMD2 and TRD never
+if (settings.Stomp.StartupCommands.Length > 0) stomp.Startup = NewStartup(stomp, settings.Stomp.StartupCommands, stomp: true);
 var commands = new CommandLoop(processor, keepAliveWithoutInput: settings.Control.Enabled);
 
 // PMD and TRD reconnect independently; the console loop (and optionally the control API) drives them.
@@ -104,6 +106,20 @@ catch (OperationCanceledException)
 
 ConsoleIO.Tee = null;
 Console.WriteLine("Bye.");
+
+// P4: each startup line goes through the same path as 'exec'. RecordControl scrubs the whole payload (lines and errors).
+StartupRunner NewStartup(WebSocketConnection c, string[] lines, bool stomp) => new(lines, stomp,
+    async (line, ct) =>
+    {
+        var r = await processor.ExecuteAsync(line, ct);
+        return new StartupLineResult(r.Ok && !r.Incomplete, r.Incomplete ? "not every topic was subscribed" : r.Error, r.Sent.Count);
+    },
+    (wsSession, attempt, done, outcomes) =>
+    {
+        recorder.RecordControl(c.LogPrefix, "startup.commands", wsSession, new { conn = c.LogPrefix, wsSession, attempt, lines = outcomes, done });
+        Console.WriteLine($"[{c.LogPrefix}] startup commands attempt {attempt}: {(done ? "all ok" : "not done, again at the next connected")}");
+    },
+    () => c.IsConnected ? c.WsSession : null);
 
 async Task CleanupThenStop(OrderGuard guard, string trigger)
 {

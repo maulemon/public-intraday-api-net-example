@@ -39,7 +39,7 @@ app.MapMethods("/ctl/{*command}", ["GET", "POST"], (string command) => state.Con
 
 Console.WriteLine($"FakeStompServer on http://127.0.0.1:{port}  sockjs heartbeat={heartbeatMs} ms");
 Console.WriteLine($"  WS  ws://127.0.0.1:{port}/user/{{server}}/{{session}}/websocket   SSO http://127.0.0.1:{port}/connect/token");
-Console.WriteLine("  control: POST /ctl/<error|oer|oer-other|trade|close|stats>  or type the command on stdin");
+Console.WriteLine("  control: POST /ctl/<error|reject/on|reject/off|oer|oer-other|trade|close|stats>  or type the command on stdin");
 
 _ = Task.Run(async () =>
 {
@@ -65,6 +65,7 @@ internal sealed class Conn(int id, WebSocket ws)
 internal sealed class FakeState(int heartbeatMs)
 {
     public long Tokens;
+    private volatile bool _reject; // reject/on: every new CONNECT gets the login-once ERROR and a close
     private long _orderReceived;
     private long _disconnectSeen;
     private long _disconnectWithReceipt;
@@ -180,6 +181,10 @@ internal sealed class FakeState(int heartbeatMs)
             conn.Frames.AddOrUpdate(command, 1, (_, v) => v + 1);
             switch (command)
             {
+                case "CONNECT" when _reject:
+                    await SendStompAsync(conn, "ERROR", new() { ["message"] = $"Error: API User {FakeUser} can login only once. Disconnecting" });
+                    await CloseAsync(conn, graceful: false);
+                    break;
                 case "CONNECT":
                     await SendStompAsync(conn, "CONNECTED", new() { ["version"] = "1.2", ["heart-beat"] = "0,0" });
                     break;
@@ -335,7 +340,7 @@ internal sealed class FakeState(int heartbeatMs)
 
     public async Task<string> ControlAsync(string commandLine)
     {
-        var command = commandLine.Trim('/').Trim().ToLowerInvariant();
+        var command = commandLine.Trim('/').Trim().ToLowerInvariant().Replace(' ', '/');
         var open = _conns.Values.Where(c => !c.Closed).ToList();
         switch (command)
         {
@@ -346,6 +351,9 @@ internal sealed class FakeState(int heartbeatMs)
                     await CloseAsync(c, graceful: false);
                 }
                 return $"error sent to {open.Count} connection(s)";
+            case "reject/on" or "reject/off":
+                _reject = command == "reject/on";
+                return $"reject {(_reject ? "on" : "off")}: new CONNECTs are {(_reject ? "refused" : "accepted")}, open connections untouched";
             case "close":
                 foreach (var c in open)
                 {
@@ -361,7 +369,7 @@ internal sealed class FakeState(int heartbeatMs)
             case "stats":
                 return Stats();
             default:
-                return "unknown command; use error | oer | oer-other | trade | close | stats";
+                return "unknown command; use error | reject/on | reject/off | oer | oer-other | trade | close | stats";
         }
     }
 

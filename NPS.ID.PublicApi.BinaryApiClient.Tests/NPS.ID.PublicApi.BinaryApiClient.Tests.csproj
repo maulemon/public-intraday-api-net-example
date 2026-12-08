@@ -29,6 +29,8 @@
        appsettings files (including the git-ignored appsettings.local.json) into this output folder. -->
   <ItemGroup>
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\AppConfig.cs" Link="Linked\AppConfig.cs" />
+    <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Connection\StartupGate.cs" Link="Linked\StartupGate.cs" />
+    <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Connection\StartupRunner.cs" Link="Linked\StartupRunner.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Trading\GuardRules.cs" Link="Linked\GuardRules.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Cli\TradingCommands.cs" Link="Linked\TradingCommands.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Recording\SegmentOpener.cs" Link="Linked\SegmentOpener.cs" />

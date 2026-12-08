@@ -21,6 +21,9 @@ public sealed class CommandCapture : IDisposable
         CurrentCapture.Value = this;
     }
 
+    /// <summary>Set by a command that did part of its job without failing (<c>stomp sub</c> with an unsent topic). Internal: never in a reply (P4 startup runs read it).</summary>
+    public bool Incomplete { get; set; }
+
     public IReadOnlyList<string> Lines { get { lock (_lines) return _lines.ToList(); } }
     public IReadOnlyList<SentFrame> Sent { get { lock (_sent) return _sent.ToList(); } }
 
