@@ -380,14 +380,26 @@ public sealed class FrameRecorder : IAsyncDisposable
         lock (_indexLock) return (segment.Path, segment.Compressed);
     }
 
+    private readonly HashSet<string> _missingReported = [];
+
+    private void ReportMissing(string path)
+    {
+        lock (_missingReported)
+        {
+            if (!_missingReported.Add(path)) return;
+        }
+        ConsoleIO.WriteError($"[REC] segment {path} missing, skipped");
+    }
+
     private IEnumerable<RecordedEvent> ScanConnection(string key, long after, long before)
     {
         foreach (var (segment, plannedOffset) in PlanScan(key, after, before))
         {
-            var (path, compressed) = SegmentFile(segment);
+            var opened = SegmentOpener.Open(() => SegmentFile(segment), ReportMissing);
+            if (opened is null) continue; // deleted or compressed away meanwhile: skip, keep scanning
+            var (file0, _, compressed) = opened.Value;
+            using var file = file0;
             var offset = compressed ? 0 : plannedOffset;
-
-            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             Stream stream = file;
             if (compressed) stream = new GZipStream(file, CompressionMode.Decompress);
             else file.Seek(offset, SeekOrigin.Begin);
