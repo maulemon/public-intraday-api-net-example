@@ -161,8 +161,14 @@ The first `contract` event after cursor 26 was seq 28: **one snapshot frame of 1
 
 | Command | Effect |
 |---|---|
-| `stomp sub <topic …>` | Subscribes to `/user/<username>/v1/<topic>`, e.g. `streaming/localview/8`, `conflated/contracts`, `streaming/deliveryAreas`. A topic starting with `/` is used as the full destination |
+| `stomp sub <topic …>` | Subscribes to `/user/<username>/v1/<topic>`, e.g. `streaming/localview/8`, `conflated/contracts`, `streaming/deliveryAreas`. A topic starting with `/` is used as the full destination. `<username>` is the STOMP user (`Stomp:Username`, else the main one). A topic that is already active on the **current** STOMP socket sends nothing and replies `ok:true`, `sent:[]`, `output` "already subscribed (sub-N)": not a drop |
 | `stomp unsub <id\|topic>` / `stomp subs` | Unsubscribe / list (ids are `sub-N`) |
+
+**Startup commands** (`Pmd:StartupCommands`, `Stomp:StartupCommands` in the settings, §12). Subscribe lines run by the client itself, so an unattended process needs nobody to type them:
+
+- PMD lines start with `csub`, `dasub`, `lvsub`, `tsub`, `pssub`, `h2hsub` or `atcsub`; STOMP lines with `stomp sub`. Anything else (trading, disruptive, `unsub`) is a startup error naming the line. Only PMD and STOMP have them (not PMD2, not TRD).
+- They run in order, as if typed for `exec`, on the **first** `connected` of that connection in this process, even when earlier logins were refused. A line fails when it is not ok or (PMD) sends nothing; then all lines run again on the next `connected`. After the first run where every line is ok they never run again: `AutoResubscribe` covers later reconnects.
+- Each run is recorded as a `startup.commands` ctl event (§7).
 
 **Connection flows** (`<c>` = `pmd`, `trd`, `pmd2` or `stomp`)
 
@@ -217,7 +223,7 @@ Injected frames that parse as a `ClientFrame` are recorded as normal `out` frame
 
 Out frames are recorded **after** the send completes. For a frame of 64 KiB or more a `send.start` ctl event is recorded first, because the server can react (e.g. close) before the send finishes, giving its reaction a lower `seq` than the out frame. Order by `send.start` in that case.
 
-**Trading. Only when the user asks.**
+**Trading. Only when the user asks.** With `Trading:Enabled=false` (§12) there is no TRD connection: every command below, `trading …`, `hb trd`, `conn trd …` and `send trd …` fail with `ok:false`, "Trading is disabled", and `orders` / `configuration` answer 404 with the same text. `status.trading` is `{"enabled":false}`.
 
 | Command | Effect |
 |---|---|
@@ -241,7 +247,9 @@ Out frames are recorded **after** the send completes. For a frame of 64 KiB or m
 |---|---|
 | `"ok":true` but `"sent":[]` | Nothing was sent. `output` says why, usually "Not connected — frame dropped". Check `status`, wait, retry |
 | `ok:false`, `error:"Unknown command…"` | Typo. Run `bapi.sh help` |
-| **After any reconnect, nothing arrives** | The client does **not** resubscribe automatically, by design (PMD, PMD2 and STOMP), **unless `AutoResubscribe` is on (R-31)** for that connection (`status` `hooks.autoResubscribe`). Then look for `resubscribe.auto` (what was sent) or `resubscribe.skipped` (what was not). Otherwise re-issue the subscriptions. Whether the server kept them is itself a finding |
+| **After any reconnect, nothing arrives** | The client does **not** resubscribe automatically, by design (PMD, PMD2 and STOMP), **unless `AutoResubscribe` is on (R-31)** for that connection (`status` `hooks.autoResubscribe`). Then look for `resubscribe.auto` (what was sent) or `resubscribe.skipped` (what was not). Otherwise re-issue the subscriptions. Whether the server kept them is itself a finding. **Startup commands** (§5) are the exception for the first logins: they run on the first `connected` of PMD / STOMP, also after refused logins, and repeat until one run is fully ok (`startup.commands` `done`) |
+| A PMD "already exists" error after a reconnect, with startup commands and `AutoResubscribe` on | Expected, not a finding about the server. If a socket was lost while a startup run was in progress, the next `connected` runs `AutoResubscribe` first and then repeats the startup lines, so a subscribe can be sent twice. STOMP answers the repeat with `sent:[]` ("already subscribed") instead |
+| `status.trading` is `{"enabled":false}` and `order` says "Trading is disabled" | `Trading:Enabled=false`. Not a fault; the client cannot trade and you must not try to enable it |
 | A connection stays disconnected and `status` shows `hooks.backoff.givenUp: true` | `MaxAttempts` was reached (`connection.given-up`). It is held like `conn <c> hold`; `conn <c> resume` retries and resets the counter |
 | `conn pmd2 open` → "API User … can login only once. Disconnecting" | MT allows **one PMD session per user** (A5, 2026-12-04). The rejected connection keeps retrying with back-off; run `conn pmd2 stop`. Repeated logins trigger "Login Throttling limit reached" |
 | `wsSession` changed between two `status` calls | A reconnect happened. Look for `ws.ended`, `ws.close` and `ws.error` events to see why |
@@ -315,6 +323,7 @@ Every event (in `events` replies and in the `.ndjson` files) has these fields:
 | `connection.given-up` | `attempts`, `maxAttempts`, `lastReason`, `lastCloseStatus`, `lastCloseDescription`, `lastError`, `sinceFirstFailureMs`. The connection is then held (`connection.held`) until `conn <c> resume` (R-32) |
 | `logins.warning` | `last20s`, `last20m`, `byConn`. Recorded once each time the login counter crosses `LoginWarn20s` / `LoginWarn20m` (conn `ALL`). A login = an HTTP 101 upgrade on PMD, PMD2 or TRD, or one STOMP `CONNECT` sent. Record-only: logins are never blocked. The counts are in `status` `logins` (R-32) |
 | `resubscribe.auto` | Just before the automatic (or manual) resubscribe frames are sent: `conn`, `wsSession`, `previousWsSession`, `items` (e.g. `["contracts","deliveryAreas","localView:[8,3,9]"]`), `trigger` (`reconnect` \| `resume` \| `manual`); STOMP adds `idMap` (old → new `sub-N`) (R-31) |
+| `startup.commands` | One run of a connection's startup commands (§5): `conn` (`PMD` or `STOMP`), `wsSession`, `attempt` (1, 2, … until `done`), `lines` (per line `line`, `ok`, `error`), `done` (true = every line ok, never runs again in this process). Failure is recorded, never fatal |
 | `resubscribe.skipped` | A reconnect happened, `AutoResubscribe` is off and the desired set is not empty: `conn`, `wsSession`, `items` = what was **not** sent (R-31) |
 | `check.silence` / `check.silence-ended` / `reconnect.silence` | Silence check (R-33). `check.silence`: `conn`, `wsSession`, `silentForMs`, `thresholdMs`, `lastFrameSeq`, `lastFrameType`. `check.silence-ended`: `silentForMs` (total), `firstFrameSeq`. `reconnect.silence`: `silentForMs` (only when silence reconnect is on) |
 | `token.same-refresh` | `conn refresh same` (or a `same` burst step): `conn`, `wsSession`, `validTo` of the current token (R-34) |
@@ -329,6 +338,14 @@ Every event (in `events` replies and in the `.ndjson` files) has these fields:
 | `check.localview` / `check.contract` / `check.cross` | `kind`, `occurrence`, `details`. See §8 |
 | `guard.print-off` / `guard.disk-low` / `guard.disk-critical` | long-run protections (§12) |
 | `checks.snapshot` | every hour: all check counters and rates per connection |
+
+**`status` fields for the unattended profile** (no names or secrets in them):
+
+| Field | Meaning |
+|---|---|
+| `environment` | `MemberTest` or `Production` (`Production` refuses to start with trading on). Also in `session.json` |
+| `trading.enabled` | `false` = `Trading:Enabled=false`: no TRD socket; the other `trading` fields are absent |
+| `stomp.separateUser` | `true` = STOMP logs in with `Stomp:Username` (a different name from the main user); `false` = it uses the main user |
 
 ---
 
@@ -513,34 +530,25 @@ Keep observations (what the data shows) separate from interpretation (what it pr
 
 - **Start:** `dotnet run --project NPS.ID.PublicApi.BinaryApiClient`, interactive. Headless: `… < /dev/null > client.out 2>&1 &`. In headless mode it keeps running and takes commands from the control folder only.
 - **Configuration** (`BinaryApi` section, usually in the git-ignored `appsettings.local.json`):
-  - `Username` and `Password`.
+  - `Username` and `Password` (BPMD, and TRD when trading is on). `Environment` (`MemberTest` default, or `Production`): shown in `status` and `session.json`; `Production` with `Trading:Enabled=true` is a startup error ("Trading must be disabled in Production"); any other value is a startup error.
+  - **`BinaryApi__…` environment variables** (e.g. `BinaryApi__Username`, `BinaryApi__Stomp__Username`, `BinaryApi__Pmd__StartupCommands__0`): they win over **every** file, `BINARY_API_SETTINGS` included. Use them for credentials on a host without `appsettings.local.json`.
   - `Control:Directory`: the control folder. The `BINARY_API_CONTROL_DIR` environment variable overrides it.
   - **`BINARY_API_SETTINGS`** (environment variable, R-45): path of one more settings file, read **after** `appsettings.local.json` (it wins). Unset = as before. `tools/session5.sh` uses it for `appsettings.session5.json`.
   - `Recording`: `Directory` (the `BINARY_API_RECORDING_DIR` environment variable overrides it; the session runners set it to `$S5_DIR/sessions` / `$S6_DIR/sessions`); `MemoryCapacity` (20,000 events); `IncludeRaw`; `Redact` (default on: `companyUsers` → count, username → `<username>`, in the recording and in control replies); `RotateMinutes` (60; 0 = one file per connection); `CompressClosedSegments` (gzip closed segments, default off); `CompactDeltas` (store deltas as `raw` only, default off; roughly halves the size); `IndexInterval`.
   - `Guards`: `AutoPrintOffFramesPerSecond` (50), `MinFreeDiskMb` (5,120: `guard.disk-low` hourly), `CriticalFreeDiskMb` (1,024: `raw` recording off), `ChecksSnapshotMinutes` (60).
   - `Pmd:PrintFrames`, `Pmd:SecondConnection` (open PMD2 at startup), `Pmd:ReceiveBufferBytes` (fixed `SO_RCVBUF` for PMD and PMD2, 0 = OS default), `Pmd:Deflate` (default true). The last two can be changed at runtime with `conn <c> rcvbuf` / `deflate`. `Pmd:AbortExisting` (default false, R-54): `abortExisting=true` on PMD/PMD2 reconnects (not documented for BPMD); runtime `conn <c> abortexisting`.
-  - `Stomp`: `Enabled` (connect at startup), `Host` (SockJS base URL, `wss://` or `ws://`), `Version` (`v1`), `HeartbeatOutgoingMs`, `SsoUrl` (empty = the BPMD one).
+  - `Stomp`: `Enabled` (connect at startup), `Host` (SockJS base URL, `wss://` or `ws://`), `Version` (`v1`), `HeartbeatOutgoingMs`, `SsoUrl` (empty = the BPMD one), `Username` / `Password` (STOMP's own user for the login and the `/user/<user>/…` topics; empty = the main user; set both or neither, else a startup error; `status.stomp.separateUser` shows which case is active). Every configured name is redacted to `<username>`.
+  - `Pmd:StartupCommands`, `Stomp:StartupCommands` (string arrays, default empty): subscribe lines run on the first `connected` of that connection, §5.
+  - `Trading:Enabled` (default true). `false`: no TRD socket, no order guard, `Trading:Host` not required, trading commands refused with "Trading is disabled" (§5), `status.trading` = `{"enabled":false}`.
   - `Trading:AutoHibe` and `Trading:AbortExisting` (on reconnects; runtime `conn trd abortexisting on|off|once`, R-54).
   - `Trading:Guard` (R-42, `Enabled` false = no checks, behaviour unchanged): `RequireTestHost` (true: refuse unless the Trading host contains `.test.`), `Allowed` (`[{"Market":"LOCAL","Area":33}, …]`), `Portfolios` (empty = refuse all), `MinLeadHours` (per market, e.g. `{"LOCAL":12,"XBID":3}`), `MaxQuantity`, `MinDistancePercent` (20) / `MinDistanceAbs` (50) (buy ≤ best ask − max(%, abs), sell ≥ best bid + max(%, abs)), `EmptyBookMaxBuy` / `EmptyBookMinSell` (bounds when the opposite side is empty), `AllowedTif` (e.g. `["GTD"]`), `MaxExpireMinutes` (60), `MaxActiveOrders`, `MaxEntriesPerRun`, `MaxModifiesPerRun`. Prices and quantities are in the API's units (prices in cents). Session 5 values: `appsettings.session5.example.json`.
   - `Blackhole` (R-44): `Script` (path of `blackhole.sh`, or the root-owned copy; empty = `conn <c> cut` disabled), `Sudo` (true: run it as `sudo -n <script>`), `DryRun` (false; true passes `--dry-run`, nothing changes).
   - `Reconnect` (R-32): reconnect back-off. Keys, all optional, defaults = the old behaviour: `InitialDelayMs` (1000), `MaxDelayMs` (30000), `ResetAfterMs` (60000: a connection open this long resets the delay and the attempt counter), `MaxAttempts` (0 = never give up; otherwise `connection.given-up` and the connection is held until `conn <c> resume`), `JitterPercent` (0; ± random share of each delay, 0–50), `ThrottledDelayMs` (0 = off; minimum next delay after a "Login Throttling limit reached" text), `LoginOnceDelayMs` (0 = off; same for "can login only once"), `LoginWarn20s` (8) and `LoginWarn20m` (18) (login counter warnings, global only, record-only). `Pmd:Reconnect` (PMD and PMD2), `Trading:Reconnect` and `Stomp:Reconnect` override the global values key by key. Runtime: `conn <c> backoff`.
   - `Pmd:AutoResubscribe`, `Stomp:AutoResubscribe` (R-31, default false): after a reconnect (not the first connect of the process), re-send the subscriptions the operator had made with the subscribe commands (`csub`, `dasub`, `lvsub`, `tsub`, `pssub`, `h2hsub`, `atcsub`; STOMP `stomp sub`), in the order contracts, delivery areas, local view (one frame with all areas), the rest in the order made. `send …` injections and server errors never change the set; `lvunsub` / `cunsub` / … remove from it. PMD and PMD2 each keep their own set; TRD has none. Runtime: `conn <c> resub on|off|now|show`.
   - `Silence` (R-33): `Enabled` (true; record-only `check.silence` events), `Multiplier` (2.0 × the advertised heartbeat interval; 30000 ms if it is 0 or missing), `StompSilenceMs` (60000), `Reconnect` (false; abort and reconnect on silence). Runtime: `conn <c> silence on|off`, `conn <c> silence reconnect on|off`.
-  - **Unattended runs (24 h, nobody to type commands).** Suggested settings; none of them is a default:
+  - **Unattended runs (24 h, nobody to type commands).** The values live in **`appsettings.unattended.example.json`** (next to `appsettings.json`; none of them is a default). It is BPMD + STOMP market data for NO1–NO4 (areas 8–11): `Trading:Enabled` false, `Environment` `MemberTest`, both `AutoResubscribe` on, `Pmd:StartupCommands` / `Stomp:StartupCommands` for the four areas, `PrintFrames` off, no `AbortExisting`, the back-off and silence values below, hourly rotation. It holds no credentials and no hosts: point `BINARY_API_SETTINGS` at it and set the credentials as `BinaryApi__Username`, `BinaryApi__Password`, `BinaryApi__Stomp__Username`, `BinaryApi__Stomp__Password`. A unit test loads it and validates it.
 
-    ```json
-    {
-      "BinaryApi": {
-        "Pmd": { "AutoResubscribe": true, "ReceiveBufferBytes": 0, "Deflate": true },
-        "Stomp": { "AutoResubscribe": true, "Reconnect": { "MaxAttempts": 10, "MaxDelayMs": 300000, "LoginOnceDelayMs": 600000 } },
-        "Reconnect": { "MaxDelayMs": 300000, "ThrottledDelayMs": 1200000, "LoginOnceDelayMs": 60000, "JitterPercent": 10 },
-        "Silence": { "Enabled": true, "Multiplier": 2.0, "Reconnect": false },
-        "Recording": { "RotateMinutes": 60, "CompressClosedSegments": true, "CompactDeltas": false }
-      }
-    }
-    ```
-
-    `MaxDelayMs` 300000 matches PowerDesk's own connector (10 s → 5 min). `ThrottledDelayMs` 20 min waits out Nord Pool's 20 logins per 20 minutes per user. STOMP gives up after 10 attempts so that a refused STOMP login cannot eat into the shared login budget; `conn stomp resume` restarts it. Silence reconnect stays off for a passive long run, so a quiet socket is recorded as a finding instead of being hidden; turn it on only for PowerDesk-like recovery. Keep an eye on `status` `logins` and on `logins.warning`.
+    `MaxDelayMs` 300000 matches PowerDesk's own connector (10 s → 5 min). `ThrottledDelayMs` 20 min waits out Nord Pool's 20 logins per 20 minutes per user. STOMP gives up after 10 attempts so that a refused STOMP login cannot eat into the shared login budget; `conn stomp resume` restarts it. Silence reconnect stays off for a passive long run, so a quiet socket is recorded as a finding instead of being hidden; turn it on only for PowerDesk-like recovery. Keep an eye on `status` `logins` and on `logins.warning`. The login counter is global: with a separate STOMP user the warnings sum **two users'** logins (each user has its own login-once and throttling budget); `byConn` splits them.
   - **Offline testing.** `tools/FakePmdServer` (repository root, see its README) fakes SSO, PMD and a minimal TRD so these features can be tried without Nord Pool: point a scratch copy of the client at it, never at `appsettings.local.json`. It also fakes ghost sessions (`--ghost-seconds`, NPQ33) and a minimal order flow for the guard. The guard rules have unit tests: `dotnet test NPS.ID.PublicApi.BinaryApiClient.Tests` (repository root; it links the sources only, so no local settings are copied).
 - **Long runs (24 h):** keep rotation on, consider `CompressClosedSegments` and `CompactDeltas`. With 10 areas the recording grows about 0.9 GB/h uncompressed.
 - **Installed on startup** into the control folder: `bapi.sh`, `README.md` (this guide), `session_report.py` and `extract_evidence.py`. All are overwritten on every start.

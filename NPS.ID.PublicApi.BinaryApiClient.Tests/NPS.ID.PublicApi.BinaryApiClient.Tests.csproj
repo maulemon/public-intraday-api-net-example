@@ -40,4 +40,9 @@
     <Protobuf Include="..\NPS.ID.PublicApi.BinaryApiClient\Proto\trading.api.v2.proto" Link="Proto\trading.api.v2.proto" GrpcServices="None" />
   </ItemGroup>
 
+  <!-- The shipped example profile, loaded by UnattendedProfileTests. Never appsettings.local.json. -->
+  <ItemGroup>
+    <Content Include="..\NPS.ID.PublicApi.BinaryApiClient\appsettings.unattended.example.json" Link="appsettings.unattended.example.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>
