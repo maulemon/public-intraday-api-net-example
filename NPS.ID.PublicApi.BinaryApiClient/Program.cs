@@ -20,6 +20,9 @@ var config = configBuilder.Build();
 
 var settings = config.GetSection("BinaryApi").Get<BinaryApiSettings>()
     ?? throw new InvalidOperationException("Missing 'BinaryApi' section in appsettings.json");
+// The runners set this so a Windows path in appsettings.local.json is not used as a relative folder on Linux.
+if (Environment.GetEnvironmentVariable("BINARY_API_RECORDING_DIR") is { Length: > 0 } recordingDir)
+    settings.Recording.Directory = recordingDir;
 
 if (string.IsNullOrWhiteSpace(settings.Pmd.Host))
     throw new InvalidOperationException("BinaryApi:Pmd:Host must be set in appsettings.json");

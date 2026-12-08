@@ -61,10 +61,10 @@ start_client() {
   log "starting client from $CLIENT_DIR"
   mkdir -p "$CONTROL"; rm -f "$CONTROL/STOP"
   if [ "$MODE" = fake ]; then
-    (cd "$CLIENT_DIR" || exit 1; BINARY_API_CONTROL_DIR="$CONTROL" nohup dotnet "$DLL" \
+    (cd "$CLIENT_DIR" || exit 1; BINARY_API_CONTROL_DIR="$CONTROL" BINARY_API_RECORDING_DIR="$RUN_DIR/sessions" nohup dotnet "$DLL" \
        < /dev/null >> "$RUN_DIR/client-$RUN_NAME.out" 2>&1 & echo $! > "$RUN_DIR/client.pid")
   else
-    (cd "$CLIENT_DIR" || exit 1; BINARY_API_CONTROL_DIR="$CONTROL" BINARY_API_SETTINGS="$SETTINGS" nohup dotnet "$DLL" \
+    (cd "$CLIENT_DIR" || exit 1; BINARY_API_CONTROL_DIR="$CONTROL" BINARY_API_RECORDING_DIR="$RUN_DIR/sessions" BINARY_API_SETTINGS="$SETTINGS" nohup dotnet "$DLL" \
        < /dev/null >> "$RUN_DIR/client-$RUN_NAME.out" 2>&1 & echo $! > "$RUN_DIR/client.pid")
   fi
   local i; for i in $(seq 1 60); do
