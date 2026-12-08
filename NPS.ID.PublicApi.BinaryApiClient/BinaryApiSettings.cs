@@ -24,6 +24,8 @@ public class BinaryApiSettings
             errors.Add("BinaryApi:Trading:Host must be set in appsettings.json");
         if (string.IsNullOrWhiteSpace(Username) || string.IsNullOrWhiteSpace(Password))
             errors.Add("BinaryApi:Username and BinaryApi:Password must be set in appsettings.json or appsettings.local.json");
+        if (string.IsNullOrWhiteSpace(Stomp.Username) != string.IsNullOrWhiteSpace(Stomp.Password))
+            errors.Add("BinaryApi:Stomp:Username and BinaryApi:Stomp:Password must be set together (or both empty = the main user)");
         var production = string.Equals(Environment, "Production", StringComparison.OrdinalIgnoreCase);
         if (!production && !string.Equals(Environment, "MemberTest", StringComparison.OrdinalIgnoreCase))
             errors.Add($"BinaryApi:Environment must be MemberTest or Production, not '{Environment}'");
@@ -31,6 +33,16 @@ public class BinaryApiSettings
             errors.Add("Trading must be disabled in Production (set BinaryApi:Trading:Enabled=false)");
         return errors;
     }
+
+    /// <summary>The STOMP login name: <c>Stomp:Username</c>, or the main <see cref="Username"/> when that is empty.</summary>
+    public string StompUsername => string.IsNullOrWhiteSpace(Stomp.Username) ? Username : Stomp.Username;
+
+    /// <summary>The STOMP password, matching <see cref="StompUsername"/>.</summary>
+    public string StompPassword => string.IsNullOrWhiteSpace(Stomp.Username) ? Password : Stomp.Password;
+
+    /// <summary>True when STOMP logs in with its own user (set and different from the main one).</summary>
+    public bool StompSeparateUser =>
+        !string.IsNullOrWhiteSpace(Stomp.Username) && !string.Equals(Stomp.Username, Username, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>SSO token endpoint URL.</summary>
     public string SsoUrl { get; set; } = "";
@@ -185,6 +197,17 @@ public class StompSettings
 
     /// <summary>Client heartbeat interval announced in CONNECT and sent while connected.</summary>
     public int HeartbeatOutgoingMs { get; set; } = 10000;
+
+    /// <summary>
+    /// STOMP's own user (login and <c>/user/&lt;user&gt;/…</c> topics). Empty = the main <c>BinaryApi:Username</c>.
+    /// Set together with <see cref="Password"/>. Never written to <c>session.json</c>.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string Username { get; set; } = "";
+
+    /// <summary>Password of <see cref="Username"/>.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string Password { get; set; } = "";
 
     /// <summary>Optional separate token endpoint for STOMP; empty = the BinaryApi SsoUrl.</summary>
     public string SsoUrl { get; set; } = "";

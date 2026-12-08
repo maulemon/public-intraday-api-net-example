@@ -28,7 +28,7 @@ Console.CancelKeyPress += (_, e) =>
     else cts.Cancel();
 };
 
-var redactor = new Redactor(settings.Recording.Redact, settings.Username);
+var redactor = new Redactor(settings.Recording.Redact, settings.Username, settings.StompUsername);
 await using var recorder = new FrameRecorder(settings.Recording, redactor);
 ConsoleIO.Tee = recorder.RecordConsole;
 SessionManifest.Write(recorder, settings);
@@ -48,7 +48,7 @@ var logins = new LoginCounter(recorder, settings.Reconnect.LoginWarn20s ?? 8, se
 var pmd = new PmdClient(settings, ssoClient, recorder, logins: logins);
 var trading = settings.Trading.Enabled ? new TradingClient(settings, ssoClient, recorder, logins) : null;
 var pmd2 = new PmdClient(settings, ssoClient, recorder, conn: "PMD2", logins: logins) { PrintFrames = false };
-var stomp = new StompPmdClient(settings, new SsoClient(settings, settings.Stomp.SsoUrl), recorder, logins);
+var stomp = new StompPmdClient(settings, new SsoClient(settings, settings.Stomp.SsoUrl, settings.StompUsername, settings.StompPassword), recorder, logins);
 orderGuard = trading is null ? null : new OrderGuard(settings.Trading.Guard, settings.Trading.Host, trading, pmd, recorder);
 var connections = new Connections(pmd, trading, pmd2, stomp, cts.Token, logins, orderGuard);
 foreach (var c in new WebSocketConnection?[] { pmd, trading, pmd2, stomp }.OfType<WebSocketConnection>()) c.Blackhole = settings.Blackhole; // R-44
@@ -81,7 +81,7 @@ if (settings.Stomp.Enabled) stomp.Start(cts.Token);
 
 if (settings.Control.Enabled)
 {
-    var control = new ControlServer(settings.Control, processor, recorder, connections, requestShutdown: cts.Cancel, environment: settings.Environment);
+    var control = new ControlServer(settings.Control, processor, recorder, connections, requestShutdown: cts.Cancel, environment: settings.Environment, stompSeparateUser: settings.StompSeparateUser);
     tasks.Add(control.RunAsync(cts.Token));
 }
 

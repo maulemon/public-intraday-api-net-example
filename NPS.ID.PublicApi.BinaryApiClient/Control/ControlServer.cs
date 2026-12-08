@@ -31,7 +31,8 @@ public sealed class ControlServer(
     FrameRecorder recorder,
     Connections connections,
     Action requestShutdown,
-    string environment = "MemberTest")
+    string environment = "MemberTest",
+    bool stompSeparateUser = false)
 {
     private readonly PmdClient pmd = connections.Pmd;
     private readonly TradingClient? trading = connections.Trading;
@@ -261,6 +262,7 @@ public sealed class ControlServer(
         },
         stomp = new
         {
+            separateUser = stompSeparateUser,
             running = connections.Stomp.IsRunning, connected = connections.Stomp.IsConnected,
             stompConnected = connections.Stomp.StompConnected, wsSession = connections.Stomp.WsSession,
             local = connections.Stomp.LocalEndPoint, remote = connections.Stomp.RemoteEndPoint,

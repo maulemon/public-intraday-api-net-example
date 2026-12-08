@@ -11,21 +11,24 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Recording;
 ///   destinations, JWT claims, console lines).</item>
 /// </list>
 /// </summary>
-public sealed class Redactor(bool enabled, string? username)
+public sealed class Redactor(bool enabled, params string?[] usernames)
 {
     public const string UsernamePlaceholder = "<username>";
     public const string CompanyUserPlaceholder = "<company-user>";
 
-    private readonly string? _username = string.IsNullOrWhiteSpace(username) ? null : username;
+    // Every distinct configured name (BPMD and STOMP user), longest first so a name containing another is replaced whole.
+    private readonly string[] _names = usernames.Where(n => !string.IsNullOrWhiteSpace(n)).Select(n => n!)
+        .Distinct(StringComparer.OrdinalIgnoreCase).OrderByDescending(n => n.Length).ToArray();
 
     public bool Enabled { get; } = enabled;
 
-    /// <summary>True when <paramref name="text"/> contains the username (case-insensitive).</summary>
+    /// <summary>True when <paramref name="text"/> contains a configured username (case-insensitive).</summary>
     public bool ContainsUsername(string text) =>
-        Enabled && _username is not null && text.Contains(_username, StringComparison.OrdinalIgnoreCase);
+        Enabled && _names.Any(n => text.Contains(n, StringComparison.OrdinalIgnoreCase));
 
     public string Scrub(string text) =>
-        ContainsUsername(text) ? text.Replace(_username!, UsernamePlaceholder, StringComparison.OrdinalIgnoreCase) : text;
+        !ContainsUsername(text) ? text
+        : _names.Aggregate(text, (t, n) => t.Replace(n, UsernamePlaceholder, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Returns a redacted copy of a trading configuration row (or the row itself when redaction is off).</summary>
     public ConfigurationRow Configuration(ConfigurationRow row)
@@ -39,7 +42,7 @@ public sealed class Redactor(bool enabled, string? username)
     }
 
     private bool IsOther(string? userId) =>
-        !string.IsNullOrEmpty(userId) && !string.Equals(userId, _username, StringComparison.OrdinalIgnoreCase);
+        !string.IsNullOrEmpty(userId) && !_names.Contains(userId, StringComparer.OrdinalIgnoreCase);
 
     private bool RedactInPlace(OrderExecutionReport r)
     {

@@ -19,14 +19,18 @@ public sealed class SsoException(HttpStatusCode status, string body)
 
 public class SsoClient
 {
-    private readonly BinaryApiSettings _settings;
     private readonly HttpClient _http;
     private readonly string _url;
+    private readonly string _username;
+    private readonly string _password;
 
     /// <param name="url">Token endpoint; null = <see cref="BinaryApiSettings.SsoUrl"/>.</param>
-    public SsoClient(BinaryApiSettings settings, string? url = null)
+    /// <param name="username">Login name; null = <see cref="BinaryApiSettings.Username"/>.</param>
+    /// <param name="password">Password; used with <paramref name="username"/>.</param>
+    public SsoClient(BinaryApiSettings settings, string? url = null, string? username = null, string? password = null)
     {
-        _settings = settings;
+        _username = username ?? settings.Username;
+        _password = password ?? settings.Password;
         _url = string.IsNullOrWhiteSpace(url) ? settings.SsoUrl : url;
         _http = new HttpClient();
         var credentials = Convert.ToBase64String(
@@ -40,8 +44,8 @@ public class SsoClient
         {
             new("grant_type", "password"),
             new("scope", "intraday_api"),
-            new("username", _settings.Username),
-            new("password", _settings.Password)
+            new("username", _username),
+            new("password", _password)
         });
 
         using var response = await _http.PostAsync(_url, content, ct);

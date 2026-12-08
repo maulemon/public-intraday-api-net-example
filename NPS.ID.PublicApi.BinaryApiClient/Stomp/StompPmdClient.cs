@@ -276,7 +276,7 @@ public sealed class StompPmdClient(BinaryApiSettings settings, SsoClient ssoClie
 
     /// <summary>Destination for a topic such as <c>streaming/localview/8</c>: /user/&lt;user&gt;/&lt;version&gt;/&lt;topic&gt;.</summary>
     public string Destination(string topic) =>
-        topic.StartsWith('/') ? topic : $"/user/{settings.Username}/{settings.Stomp.Version}/{topic.Trim('/')}";
+        topic.StartsWith('/') ? topic : $"/user/{settings.StompUsername}/{settings.Stomp.Version}/{topic.Trim('/')}";
 
     public async Task<string> SubscribeAsync(string topic, CancellationToken ct)
     {
