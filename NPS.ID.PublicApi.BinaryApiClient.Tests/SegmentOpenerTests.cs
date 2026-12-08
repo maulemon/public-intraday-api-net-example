@@ -35,6 +35,15 @@ public sealed class SegmentOpenerTests : IDisposable
     }
 
     [Fact]
+    public void Access_denied_is_skipped_like_a_missing_file()
+    {
+        // Opening a directory as a file throws UnauthorizedAccessException, as a delete-pending file does on Windows.
+        string? reported = null;
+        Assert.Null(SegmentOpener.Open(() => (_dir, false), m => reported = m));
+        Assert.Equal(_dir, reported);
+    }
+
+    [Fact]
     public void Segment_compressed_meanwhile_opens_the_gz()
     {
         var plain = Path.Combine(_dir, "a.ndjson");

@@ -37,6 +37,12 @@ public sealed class Connections(PmdClient pmd, TradingClient? trading, PmdClient
         _ => null,
     };
 
+    /// <summary>Why <see cref="Find"/> returned null: "Trading is disabled" for <c>trd</c> with trading off, else unknown.</summary>
+    public string NotFoundMessage(string name) =>
+        name.Equals("trd", StringComparison.OrdinalIgnoreCase) && Trading is null
+            ? Cli.TradingCommands.DisabledMessage
+            : $"Unknown connection '{name}'. Use {Names}.";
+
     /// <summary>True for connections that can be opened and stopped at runtime.</summary>
     public bool IsOptional(WebSocketConnection c) => ReferenceEquals(c, Pmd2) || ReferenceEquals(c, Stomp);
 

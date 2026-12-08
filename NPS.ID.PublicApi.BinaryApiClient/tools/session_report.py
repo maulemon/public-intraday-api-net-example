@@ -76,8 +76,23 @@ def payload(e):
     return frame.get(key) or {}
 
 
+def stomp_headers(e):
+    return (e.get("frame") or {}).get("headers") or {}
+
+
+def is_snapshot(e):
+    """BPMD: payload isSnapshot. STOMP: the x-nps-snapshot header."""
+    if e["conn"] == "STOMP":
+        return stomp_headers(e).get("x-nps-snapshot") == "true"
+    return bool(payload(e).get("isSnapshot"))
+
+
 def target_of(e):
-    """Subscription target of a subscribe/unsubscribe frame, as the in-frame type name, plus its arguments."""
+    """Subscription target of a subscribe/unsubscribe frame, as the in-frame type name, plus its arguments.
+    STOMP: the destination after /v1/ (e.g. streaming/localview/8) and the subscription id."""
+    if e["conn"] == "STOMP":
+        h = stomp_headers(e)
+        return (h.get("destination") or "?").split("/v1/", 1)[-1], {"id": h.get("id")}
     body = payload(e)
     for k, v in body.items():
         return camel_to_snake(k), v
@@ -217,16 +232,20 @@ def section_subscriptions(events):
         # Frames answering this subscription: same connection and WebSocket session, until the next subscribe
         # for the same target.
         nxt = next((s["seq"] for s in subs[i + 1:] if s["conn"] == sub["conn"] and target_of(s)[0] == target), None)
+        if sub["conn"] == "STOMP":  # MESSAGE frames name their subscription id
+            answers = lambda e: e["dir"] == "in" and stomp_headers(e).get("subscription") == args.get("id")
+        else:
+            answers = lambda e: e["dir"] == "in" and e["type"] == target
         frames = [e for e in events
-                  if e["dir"] == "in" and e["type"] == target and e["conn"] == sub["conn"]
+                  if answers(e) and e["conn"] == sub["conn"]
                   and e.get("wsSession") == sub.get("wsSession") and e["seq"] > sub["seq"]
                   and (nxt is None or e["seq"] < nxt)]
         errors = [e for e in events if e["dir"] == "in" and e["type"] == "error" and e["conn"] == sub["conn"]
                   and e["seq"] > sub["seq"] and (nxt is None or e["seq"] < nxt)
                   and (e.get("requestId") is None or e.get("requestId") == sub.get("requestId"))][:1]
         by_area = defaultdict(list)
-        for f in frames:
-            by_area[payload(f).get("deliveryAreaId", "-")].append(f)
+        for f in frames:  # STOMP: one area per destination, already in the target
+            by_area["-" if sub["conn"] == "STOMP" else payload(f).get("deliveryAreaId", "-")].append(f)
         if not by_area:
             note = f"no frames; error: {describe_frame(errors[0])}" if errors else "no frames"
             out.append(f"| {sub['seq']} | {sub['conn']} | {target} | `{json.dumps(args)}` | - | {note} | | | | |")
@@ -234,10 +253,10 @@ def section_subscriptions(events):
         for area, fs in sorted(by_area.items(), key=lambda kv: str(kv[0])):
             burst = []
             for f in fs:
-                if not payload(f).get("isSnapshot"):
+                if not is_snapshot(f):
                     break
                 burst.append(f)
-            first_delta = next((f for f in fs if not payload(f).get("isSnapshot")), None)
+            first_delta = next((f for f in fs if not is_snapshot(f)), None)
             ms = lambda e: (e["_t"] - sub["_t"]).total_seconds() * 1000
             span = (burst[-1]["_t"] - burst[0]["_t"]).total_seconds() * 1000 if burst else None
             out.append(f"| {sub['seq']} | {sub['conn']} | {target} | `{json.dumps(args)}` | {area} | {fmt_ms(ms(fs[0]))} "
@@ -254,7 +273,8 @@ def section_heartbeats(events):
     for e in events:
         key = (e["conn"], e.get("wsSession"))
         if e["dir"] == "in" and e["type"] == "connected":
-            advertised[key] = payload(e).get("heartbeatIntervalMs")
+            advertised[key] = (f"heart-beat {stomp_headers(e).get('heart-beat')}" if e["conn"] == "STOMP"
+                               else payload(e).get("heartbeatIntervalMs"))
         elif e["type"] == "heartbeat" and e["dir"] == "in":
             received[key].append(e["_t"])
         elif e["type"] == "heartbeat" and e["dir"] == "out":

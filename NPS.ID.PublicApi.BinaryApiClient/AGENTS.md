@@ -223,7 +223,7 @@ Injected frames that parse as a `ClientFrame` are recorded as normal `out` frame
 
 Out frames are recorded **after** the send completes. For a frame of 64 KiB or more a `send.start` ctl event is recorded first, because the server can react (e.g. close) before the send finishes, giving its reaction a lower `seq` than the out frame. Order by `send.start` in that case.
 
-**Trading. Only when the user asks.** With `Trading:Enabled=false` (§12) there is no TRD connection: every command below, `trading …`, `hb trd`, `conn trd …` and `send trd …` fail with `ok:false`, "Trading is disabled", and `orders` / `configuration` answer 404 with the same text. `status.trading` is `{"enabled":false}`.
+**Trading. Only when the user asks.** With `Trading:Enabled=false` (§12) there is no TRD connection: every command below, `trading …`, `hb trd`, `conn trd …`, `send trd …`, `net cut …trd…` and the `.scn` step `assert connected trd` fail with `ok:false`, "Trading is disabled", and `orders` / `configuration` answer 404 with the same text. `status.trading` is `{"enabled":false}`.
 
 | Command | Effect |
 |---|---|

@@ -286,7 +286,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         _givenUp = false;
         DateTime? firstFailureAt = null;
 
-        while (!ct.IsCancellationRequested)
+        while (!ct.IsCancellationRequested && !_stopping)
         {
             if (_held)
             {
@@ -330,6 +330,9 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
                 LogError("ERROR", ex.Message);
                 recorder.RecordControl(LogPrefix, "ws.error", _wsSession, DescribeException(ex));
             }
+
+            // Quit / stop: whoever closed the socket, no back-off and no new login (T3: sso.request and reconnect.wait after quit).
+            if (_stopping) break;
 
             // A server-initiated end: back off too, or a server that rejects every login
             // ("can login only once", invalid token) is hammered (A5: 57 logins in 17 s → login throttling).
@@ -470,6 +473,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     public bool Start(CancellationToken appCt)
     {
         if (IsRunning) return false;
+        _stopping = false;
         _runCts = CancellationTokenSource.CreateLinkedTokenSource(appCt);
         var token = _runCts.Token;
         _runTask = Task.Run(() => RunAsync(token), CancellationToken.None);
@@ -480,12 +484,23 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     public async Task<bool> StopAsync()
     {
         if (!IsRunning) return false;
+        _stopping = true;
         try { await CloseAsync("Client stop", CancellationToken.None); }
         catch (Exception ex) when (ex is WebSocketException or InvalidOperationException) { /* stopping anyway */ }
         await _runCts!.CancelAsync();
         try { await _runTask!; } catch (OperationCanceledException) { }
         return true;
     }
+
+    /// <summary>Quit: closes gracefully and ends <see cref="RunAsync"/> after this socket (no reconnect).</summary>
+    public Task QuitAsync(string reason)
+    {
+        _stopping = true;
+        return CloseAsync(reason, CancellationToken.None);
+    }
+
+    // Set by quit/stop: RunAsync ends after the current socket instead of reconnecting.
+    private volatile bool _stopping;
 
     /// <summary>Gracefully closes the WebSocket (status 1000) if it is open.</summary>
     public async Task CloseAsync(string reason, CancellationToken ct)

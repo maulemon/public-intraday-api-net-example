@@ -388,7 +388,7 @@ public sealed class FrameRecorder : IAsyncDisposable
         {
             if (!_missingReported.Add(path)) return;
         }
-        ConsoleIO.WriteError($"[REC] segment {path} missing, skipped");
+        ConsoleIO.Write($"[REC] segment {path} missing, skipped"); // expected after an uploader removed it: not an error
     }
 
     private IEnumerable<RecordedEvent> ScanConnection(string key, long after, long before)

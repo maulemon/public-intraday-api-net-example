@@ -139,7 +139,7 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
             case "send":
             {
                 if (args.Length < 2) throw new CommandException($"Usage: send <{Connections.Names}> <json|b64|text|size> <argument…>");
-                var target = connections.Find(args[0]) ?? throw new CommandException($"Unknown connection '{args[0]}'. Use {Connections.Names}.");
+                var target = connections.Find(args[0]) ?? throw new CommandException(connections.NotFoundMessage(args[0]));
                 var mode = args[1].ToLowerInvariant();
                 // No argument, "" or '' = empty (R-24): b64/text send an empty frame; json/size reject it in InjectAsync.
                 var argument = string.Join(' ', args[2..]);
@@ -195,11 +195,14 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
                 if (Guard is { Enabled: true } guard) await guard.CleanupAsync("quit"); // R-42
                 // Best effort: a failed close handshake must not cancel the quit (session 6 S6END: PMD's close threw,
                 // quit failed and both connections reconnected).
+                // STOMP and PMD2 first: PMD's RunAsync ends with its socket and starts the app shutdown, which would
+                // abort STOMP before the DISCONNECT receipt and close handshake.
                 await Task.WhenAll(
-                    QuitStep("PMD", _pmd.CloseAsync("User quit", CancellationToken.None)),
-                    QuitStep("TRD", _trading?.CloseAsync("User quit", CancellationToken.None) ?? Task.CompletedTask),
                     QuitStep("PMD2", connections.Pmd2.StopAsync()),
                     QuitStep("STOMP", connections.Stomp.StopAsync()));
+                await Task.WhenAll(
+                    QuitStep("PMD", _pmd.QuitAsync("User quit")),
+                    QuitStep("TRD", _trading?.QuitAsync("User quit") ?? Task.CompletedTask));
                 return false;
 
             default:
@@ -280,7 +283,7 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
                 var state = args[2].ToLowerInvariant();
                 BlackholeRunner.RequireScript(settings, "net cut");
                 var targets = args[1].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                    .Select(n => connections.Find(n) ?? throw new CommandException($"Unknown connection '{n}'. Use {Connections.Names}."))
+                    .Select(n => connections.Find(n) ?? throw new CommandException(connections.NotFoundMessage(n)))
                     .Distinct().ToList();
                 if (targets.Count == 0) throw new CommandException(usage);
 

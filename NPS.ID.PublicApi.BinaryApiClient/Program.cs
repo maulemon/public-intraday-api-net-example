@@ -16,8 +16,10 @@ var settings = config.GetSection("BinaryApi").Get<BinaryApiSettings>()
 if (Environment.GetEnvironmentVariable("BINARY_API_RECORDING_DIR") is { Length: > 0 } recordingDir)
     settings.Recording.Directory = recordingDir;
 
+// A refused startup line is quoted in the error; a full /user/<name>/… destination must not print the name.
 if (settings.Validate() is { Count: > 0 } errors)
-    throw new InvalidOperationException(string.Join(Environment.NewLine, errors));
+    throw new InvalidOperationException(new Redactor(settings.Recording.Redact, settings.Username, settings.StompUsername)
+        .Scrub(string.Join(Environment.NewLine, errors)));
 
 using var cts = new CancellationTokenSource();
 OrderGuard? orderGuard = null;

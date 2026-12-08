@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using NPS.Intraday.Edge.Trading.V2;
 
 namespace NPS.ID.PublicApi.BinaryApiClient.Recording;
@@ -17,8 +18,13 @@ public sealed class Redactor(bool enabled, params string?[] usernames)
     public const string CompanyUserPlaceholder = "<company-user>";
 
     // Every distinct configured name (BPMD and STOMP user), longest first so a name containing another is replaced whole.
-    private readonly string[] _names = usernames.Where(n => !string.IsNullOrWhiteSpace(n)).Select(n => n!)
+    private readonly string[] _names = (usernames ?? []).Where(n => !string.IsNullOrWhiteSpace(n)).Select(n => n!)
         .Distinct(StringComparer.OrdinalIgnoreCase).OrderByDescending(n => n.Length).ToArray();
+
+    // One pass over the text: a replaced "<username>" is never scanned again (a name like "user" can't corrupt it).
+    private Regex? _pattern;
+    private Regex Pattern => _pattern ??= new Regex(string.Join('|', _names.Select(Regex.Escape)),
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     public bool Enabled { get; } = enabled;
 
@@ -27,8 +33,7 @@ public sealed class Redactor(bool enabled, params string?[] usernames)
         Enabled && _names.Any(n => text.Contains(n, StringComparison.OrdinalIgnoreCase));
 
     public string Scrub(string text) =>
-        !ContainsUsername(text) ? text
-        : _names.Aggregate(text, (t, n) => t.Replace(n, UsernamePlaceholder, StringComparison.OrdinalIgnoreCase));
+        !ContainsUsername(text) ? text : Pattern.Replace(text, UsernamePlaceholder);
 
     /// <summary>Returns a redacted copy of a trading configuration row (or the row itself when redaction is off).</summary>
     public ConfigurationRow Configuration(ConfigurationRow row)

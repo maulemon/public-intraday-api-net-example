@@ -86,5 +86,13 @@ public class StompUserTests
     {
         Assert.Equal("fake-user", new Redactor(false, "fake-user").Scrub("fake-user"));
         Assert.Equal("fake-user", new Redactor(true, "", null).Scrub("fake-user"));
+        Assert.Equal("fake-user", new Redactor(true, null!).Scrub("fake-user")); // lone null = null params array
+    }
+
+    [Fact]
+    public void A_name_inside_the_placeholder_does_not_corrupt_it()
+    {
+        // Sequential replacing turned "<username>" into "<<username>name>" once "user" was replaced after "fake".
+        Assert.Equal("<username> <username> <username>", new Redactor(true, "fake", "user").Scrub("fake user FAKE"));
     }
 }

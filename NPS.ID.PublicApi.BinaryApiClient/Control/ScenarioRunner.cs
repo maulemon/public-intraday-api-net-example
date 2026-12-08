@@ -170,7 +170,7 @@ public sealed partial class ScenarioRunner(CommandProcessor processor, FrameReco
         {
             case "connected":
             {
-                var c = connections.Find(rest) ?? throw new ArgumentException($"Unknown connection '{rest}'.");
+                var c = connections.Find(rest) ?? throw new ArgumentException(connections.NotFoundMessage(rest));
                 detail = new { connected = c.IsConnected, wsSession = c.WsSession };
                 return c.IsConnected;
             }

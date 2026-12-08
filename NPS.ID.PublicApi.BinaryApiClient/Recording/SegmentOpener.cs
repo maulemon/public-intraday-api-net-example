@@ -19,7 +19,8 @@ public static class SegmentOpener
                 var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 return (file, path, compressed);
             }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            // UnauthorizedAccessException: Windows reports a file that is being deleted (delete pending) this way.
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or UnauthorizedAccessException)
             {
                 if (attempt == 1) { onMissing(path); return null; }
                 var (path2, compressed2) = resolve();
