@@ -184,11 +184,13 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
             case "exit":
             case "q":
                 if (Guard is { Enabled: true } guard) await guard.CleanupAsync("quit"); // R-42
+                // Best effort: a failed close handshake must not cancel the quit (session 6 S6END: PMD's close threw,
+                // quit failed and both connections reconnected).
                 await Task.WhenAll(
-                    _pmd.CloseAsync("User quit", CancellationToken.None),
-                    _trading.CloseAsync("User quit", CancellationToken.None),
-                    connections.Pmd2.StopAsync(),
-                    connections.Stomp.StopAsync());
+                    QuitStep("PMD", _pmd.CloseAsync("User quit", CancellationToken.None)),
+                    QuitStep("TRD", _trading.CloseAsync("User quit", CancellationToken.None)),
+                    QuitStep("PMD2", connections.Pmd2.StopAsync()),
+                    QuitStep("STOMP", connections.Stomp.StopAsync()));
                 return false;
 
             default:
@@ -436,6 +438,12 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
     // -------------------------------------------------------------------------
 
     public static void PrintHelp() => ConsoleIO.Write(HelpText);
+
+    private static async Task QuitStep(string conn, Task step)
+    {
+        try { await step; }
+        catch (Exception ex) { ConsoleIO.WriteError($"[{conn}] close on quit failed (quitting anyway): {ex.Message}"); }
+    }
 
     public const string HelpText = """
 

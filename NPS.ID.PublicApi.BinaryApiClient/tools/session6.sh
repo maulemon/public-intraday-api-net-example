@@ -228,7 +228,7 @@ step_LOC3() {
   order_cycle LOC3 LOCAL 33 12 price qtyup qtydown deac; rc=$?
   # Our order ids as they show up in the STOMP local view (the analysis compares 'I<n>' with BPMD's <n>).
   local ids; ids="$(printf "'%s'," "${ORDER_IDS[@]:-}")"
-  r="$(B events after="$from" conn=STOMP type=localview limit=1000 \
+  r="$(lib events-all "$CONTROL/bapi.sh" after="$from" conn=STOMP type=localview \
       | J "{'messages': len(d['events']), 'hits': {i: sum(1 for e in d['events'] if ('I' + i) in str(e.get('frame'))) for i in sorted(set([$ids])) if i}}")"
   kv stompLocalview "$r"
   cur="$(x conn stomp stop)"

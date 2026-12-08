@@ -12,6 +12,7 @@
     s5lib.py since <iso> <iso>                               seconds between two timestamps
     s5lib.py our-order <contractId>                         stdin: orders array; latest ACTI order not of a colleague
     s5lib.py probe-batch                                     stdin: events reply; prints JSON {cursor, refusals, ...}
+    s5lib.py events-all <bapi.sh> after=<seq> [key=value …]   pages 'events' to the current lastSeq
     s5lib.py summary <stateFile> <reportScript> <out.md> [<title>] [<ghost-table.csv>]
     s5lib.py ref-receipts <recordingDir>                     the reference client's DISCONNECT receipts (client.stopped)
     s5lib.py probe-arm <bapi.sh> <saveDir> <conn> <schedule> <scale> <minMs>     before a trigger (R-55)
@@ -285,6 +286,24 @@ def bapi(script, *args):
         return json.loads(r.stdout) if r.stdout.strip() else {}
     except ValueError:
         return {}
+
+
+def cmd_events_all(args):
+    """events-all <bapi.sh> after=<seq> [filter=…]: pages 'events' up to the lastSeq at the call and prints
+    {"cursor", "events"}. One call is not enough: with source=auto a range older than memory returns only its disk
+    part and stops at oldestSeqInMemory - 1 (session 6 LOC3 saw 2 of 6 STOMP local view messages)."""
+    script, kv = args[0], dict(a.split("=", 1) for a in args[1:])
+    cursor, end = int(kv.pop("after", 0)), int(bapi(script, "status").get("lastSeq", 0))
+    kv.setdefault("limit", "1000")
+    events = []
+    while cursor < end:
+        d = bapi(script, "events", f"after={cursor}", *(f"{k}={v}" for k, v in kv.items()))
+        nxt = int(d.get("cursor", cursor))
+        events += d.get("events", [])
+        if nxt <= cursor:
+            break
+        cursor = nxt
+    print(json.dumps({"cursor": cursor, "events": events}))
 
 
 def parse_schedule(text, scale, min_ms):
@@ -630,7 +649,7 @@ def main():
         "scale": cmd_scale, "pick-contract": cmd_pick_contract, "our-order": cmd_our_order, "buy-price": cmd_buy_price,
         "pick-portfolio": cmd_pick_portfolio, "since": cmd_since,
         "probe-batch": cmd_probe_batch, "summary": cmd_summary, "ref-receipts": cmd_ref_receipts,
-        "probe-arm": cmd_probe_arm, "probe-restore": cmd_probe_restore, "probe-watch": cmd_probe_watch,
+        "events-all": cmd_events_all, "probe-arm": cmd_probe_arm, "probe-restore": cmd_probe_restore, "probe-watch": cmd_probe_watch,
     }[cmd](args)
 
 
