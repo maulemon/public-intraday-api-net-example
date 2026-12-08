@@ -4,6 +4,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "NPS.ID.PublicApi.Client", "
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "NPS.ID.PublicApi.BinaryApiClient", "NPS.ID.PublicApi.BinaryApiClient\NPS.ID.PublicApi.BinaryApiClient.csproj", "{D4C86B41-5279-4312-BF3E-1EA8DA0CEB3A}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "NPS.ID.PublicApi.BinaryApiClient.Tests", "NPS.ID.PublicApi.BinaryApiClient.Tests\NPS.ID.PublicApi.BinaryApiClient.Tests.csproj", "{461B8F7E-DC57-411C-ADAA-D3F9A2629807}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -18,5 +20,9 @@ Global
 		{D4C86B41-5279-4312-BF3E-1EA8DA0CEB3A}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{D4C86B41-5279-4312-BF3E-1EA8DA0CEB3A}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{D4C86B41-5279-4312-BF3E-1EA8DA0CEB3A}.Release|Any CPU.Build.0 = Release|Any CPU
+		{461B8F7E-DC57-411C-ADAA-D3F9A2629807}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{461B8F7E-DC57-411C-ADAA-D3F9A2629807}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{461B8F7E-DC57-411C-ADAA-D3F9A2629807}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{461B8F7E-DC57-411C-ADAA-D3F9A2629807}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 EndGlobal
