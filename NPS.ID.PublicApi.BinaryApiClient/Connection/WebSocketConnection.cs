@@ -410,7 +410,12 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// <summary>Records the server text of this attempt (error frame, close description, handshake error) for the back-off text rules.</summary>
     protected void NoteServerText(string? text)
     {
-        if (!string.IsNullOrEmpty(text)) _lastServerText = text;
+        if (string.IsNullOrEmpty(text)) return;
+        // A later text (STOMP: close description "fake" after the ERROR frame) must not erase a login-once/throttled text.
+        if (_lastServerText is null
+            || text.Contains(BackoffOptions.ThrottledText, StringComparison.OrdinalIgnoreCase)
+            || text.Contains(BackoffOptions.LoginOnceText, StringComparison.OrdinalIgnoreCase))
+            _lastServerText = text;
     }
 
     /// <summary>Records and waits the back-off; false when cancelled.</summary>
