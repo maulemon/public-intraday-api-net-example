@@ -20,8 +20,11 @@ public sealed record CommandResult(bool Ok, bool Quit, string? Error, IReadOnlyL
 public sealed class CommandProcessor(Connections connections, FrameRecorder recorder)
 {
     private readonly PmdClient _pmd = connections.Pmd;
-    private readonly TradingClient _trading = connections.Trading;
-    private readonly OrderBuilder _orders = new(connections.Pmd.Contracts, connections.Trading.Configuration, connections.Trading.Orders);
+    // Null when Trading:Enabled is false; DispatchAsync refuses every trading command first, Trd / Orders guard the rest.
+    private readonly TradingClient? _trading = connections.Trading;
+    private readonly OrderBuilder? _orders = connections.Trading is { } t ? new(connections.Pmd.Contracts, t.Configuration, t.Orders) : null;
+    private TradingClient Trd => _trading ?? throw new CommandException(TradingCommands.DisabledMessage);
+    private OrderBuilder Orders => _orders ?? throw new CommandException(TradingCommands.DisabledMessage);
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     public async Task<CommandResult> ExecuteAsync(string line, CancellationToken ct)
@@ -58,6 +61,8 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
     /// <summary>Returns false when the loop should terminate.</summary>
     private async Task<bool> DispatchAsync(string command, string[] args, CancellationToken ct)
     {
+        if (_trading is null && TradingCommands.IsTradingCommand(command, args))
+            throw new CommandException(TradingCommands.DisabledMessage);
         if (await TryPmdCommandAsync(_pmd, command, args, ct)) return true;
 
         switch (command)
@@ -74,47 +79,47 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
                 break;
 
             // ---------------- Trading subscriptions ----------------
-            case "oersub":   await _trading.SubscribeOrderExecutionReportAsync(OptionalInt(args, command), ct); break;
-            case "oerunsub": await _trading.UnsubscribeOrderExecutionReportAsync(ct); break;
-            case "ptsub":    await _trading.SubscribePrivateTradeAsync(OptionalInt(args, command), ct); break;
-            case "ptunsub":  await _trading.UnsubscribePrivateTradeAsync(ct); break;
-            case "tlsub":    await _trading.SubscribeThrottlingLimitAsync(ct); break;
-            case "tlunsub":  await _trading.UnsubscribeThrottlingLimitAsync(ct); break;
-            case "cfgsub":   await _trading.SubscribeConfigurationAsync(ct); break;
-            case "cfgunsub": await _trading.UnsubscribeConfigurationAsync(ct); break;
+            case "oersub":   await Trd.SubscribeOrderExecutionReportAsync(OptionalInt(args, command), ct); break;
+            case "oerunsub": await Trd.UnsubscribeOrderExecutionReportAsync(ct); break;
+            case "ptsub":    await Trd.SubscribePrivateTradeAsync(OptionalInt(args, command), ct); break;
+            case "ptunsub":  await Trd.UnsubscribePrivateTradeAsync(ct); break;
+            case "tlsub":    await Trd.SubscribeThrottlingLimitAsync(ct); break;
+            case "tlunsub":  await Trd.UnsubscribeThrottlingLimitAsync(ct); break;
+            case "cfgsub":   await Trd.SubscribeConfigurationAsync(ct); break;
+            case "cfgunsub": await Trd.UnsubscribeConfigurationAsync(ct); break;
 
             // ---------------- Trading requests ----------------
             case "order":
             {
-                var entry = _orders.BuildOrderEntry(ParseOverrides(args), out var clientOrderId);
+                var entry = Orders.BuildOrderEntry(ParseOverrides(args), out var clientOrderId);
                 Guard?.CheckEntry(entry); // R-42: throws when refused
-                if (await _trading.SendOrderEntryAsync(entry, clientOrderId, ct)) Guard?.EntrySent(entry, clientOrderId);
+                if (await Trd.SendOrderEntryAsync(entry, clientOrderId, ct)) Guard?.EntrySent(entry, clientOrderId);
                 break;
             }
             case "modify":
             {
                 if (args.Length == 0) throw new CommandException("Usage: modify <orderId|clientOrderId|last> [qty=..] [price=..] [tif=..] [expire=<min>] [text=..]");
-                var modification = _orders.BuildModify(args[0], ParseOverrides(args[1..]));
+                var modification = Orders.BuildModify(args[0], ParseOverrides(args[1..]));
                 Guard?.CheckModify(modification);
-                if (await _trading.SendModificationAsync(modification, ct)) Guard?.ModifySent();
+                if (await Trd.SendModificationAsync(modification, ct)) Guard?.ModifySent();
                 break;
             }
             case "deac":
             {
                 if (args.Length == 0) throw new CommandException("Usage: deac <orderId|clientOrderId|last>");
-                await _trading.SendModificationAsync(_orders.BuildDeactivate(args[0]), ct);
+                await Trd.SendModificationAsync(Orders.BuildDeactivate(args[0]), ct);
                 break;
             }
             case "badorder":
             {
                 Guard?.CheckBadRequest(command);
-                var entry = _orders.BuildInvalidOrderEntry(out var clientOrderId);
-                await _trading.SendOrderEntryAsync(entry, clientOrderId, ct);
+                var entry = Orders.BuildInvalidOrderEntry(out var clientOrderId);
+                await Trd.SendOrderEntryAsync(entry, clientOrderId, ct);
                 break;
             }
             case "badmodify":
                 Guard?.CheckBadRequest(command);
-                await _trading.SendModificationAsync(_orders.BuildInvalidModify(), ct);
+                await Trd.SendModificationAsync(Orders.BuildInvalidModify(), ct);
                 break;
             case "trading":
                 await TradingGuardAsync(args);
@@ -171,7 +176,7 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
             {
                 var target = args.Length > 0 ? args[0].ToLowerInvariant() : "all";
                 if (target is "pmd" or "all") await _pmd.SendHeartbeatAsync(ct);
-                if (target is "trd" or "all") await _trading.SendHeartbeatAsync(ct);
+                if (target is "trd" or "all" && _trading is not null) await _trading.SendHeartbeatAsync(ct);
                 if (target is "pmd2") await connections.Pmd2.SendHeartbeatAsync(ct);
                 if (target is not ("pmd" or "trd" or "pmd2" or "all")) throw new CommandException("Usage: hb [pmd|trd|pmd2]");
                 break;
@@ -188,7 +193,7 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
                 // quit failed and both connections reconnected).
                 await Task.WhenAll(
                     QuitStep("PMD", _pmd.CloseAsync("User quit", CancellationToken.None)),
-                    QuitStep("TRD", _trading.CloseAsync("User quit", CancellationToken.None)),
+                    QuitStep("TRD", _trading?.CloseAsync("User quit", CancellationToken.None) ?? Task.CompletedTask),
                     QuitStep("PMD2", connections.Pmd2.StopAsync()),
                     QuitStep("STOMP", connections.Stomp.StopAsync()));
                 return false;

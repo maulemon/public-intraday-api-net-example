@@ -16,14 +16,8 @@ var settings = config.GetSection("BinaryApi").Get<BinaryApiSettings>()
 if (Environment.GetEnvironmentVariable("BINARY_API_RECORDING_DIR") is { Length: > 0 } recordingDir)
     settings.Recording.Directory = recordingDir;
 
-if (string.IsNullOrWhiteSpace(settings.Pmd.Host))
-    throw new InvalidOperationException("BinaryApi:Pmd:Host must be set in appsettings.json");
-
-if (string.IsNullOrWhiteSpace(settings.Trading.Host))
-    throw new InvalidOperationException("BinaryApi:Trading:Host must be set in appsettings.json");
-
-if (string.IsNullOrWhiteSpace(settings.Username) || string.IsNullOrWhiteSpace(settings.Password))
-    throw new InvalidOperationException("BinaryApi:Username and BinaryApi:Password must be set in appsettings.json or appsettings.local.json");
+if (settings.Validate() is { Count: > 0 } errors)
+    throw new InvalidOperationException(string.Join(Environment.NewLine, errors));
 
 using var cts = new CancellationTokenSource();
 OrderGuard? orderGuard = null;
@@ -41,7 +35,10 @@ SessionManifest.Write(recorder, settings);
 
 Console.WriteLine("Binary API Test Client");
 Console.WriteLine($"PMD host:     {settings.Pmd.Host}");
-Console.WriteLine($"Trading host: {settings.Trading.Host}  (autoHibe={settings.Trading.AutoHibe}, abortExisting={settings.Trading.AbortExisting})");
+Console.WriteLine($"Environment:  {settings.Environment}");
+Console.WriteLine(settings.Trading.Enabled
+    ? $"Trading host: {settings.Trading.Host}  (autoHibe={settings.Trading.AutoHibe}, abortExisting={settings.Trading.AbortExisting})"
+    : "Trading:      disabled (Trading:Enabled=false)");
 Console.WriteLine($"Recording:    {recorder.SessionDirectory ?? "disabled"}  (redact={settings.Recording.Redact}, rotate={settings.Recording.RotateMinutes} min)");
 Console.WriteLine("Press Ctrl+C or type 'quit' to exit.");
 Console.WriteLine();
@@ -49,22 +46,22 @@ Console.WriteLine();
 var ssoClient = new SsoClient(settings);
 var logins = new LoginCounter(recorder, settings.Reconnect.LoginWarn20s ?? 8, settings.Reconnect.LoginWarn20m ?? 18);
 var pmd = new PmdClient(settings, ssoClient, recorder, logins: logins);
-var trading = new TradingClient(settings, ssoClient, recorder, logins);
+var trading = settings.Trading.Enabled ? new TradingClient(settings, ssoClient, recorder, logins) : null;
 var pmd2 = new PmdClient(settings, ssoClient, recorder, conn: "PMD2", logins: logins) { PrintFrames = false };
 var stomp = new StompPmdClient(settings, new SsoClient(settings, settings.Stomp.SsoUrl), recorder, logins);
-orderGuard = new OrderGuard(settings.Trading.Guard, settings.Trading.Host, trading, pmd, recorder);
+orderGuard = trading is null ? null : new OrderGuard(settings.Trading.Guard, settings.Trading.Host, trading, pmd, recorder);
 var connections = new Connections(pmd, trading, pmd2, stomp, cts.Token, logins, orderGuard);
-foreach (var c in new WebSocketConnection[] { pmd, trading, pmd2, stomp }) c.Blackhole = settings.Blackhole; // R-44
+foreach (var c in new WebSocketConnection?[] { pmd, trading, pmd2, stomp }.OfType<WebSocketConnection>()) c.Blackhole = settings.Blackhole; // R-44
 
 // R-42: with the order guard on, SIGTERM deactivates our orders before the client stops (otherwise the default applies).
-using var sigterm = orderGuard.Enabled
+using var sigterm = orderGuard is { Enabled: true } sigtermGuard
     ? System.Runtime.InteropServices.PosixSignalRegistration.Create(System.Runtime.InteropServices.PosixSignal.SIGTERM, ctx =>
     {
         ctx.Cancel = true;
-        _ = CleanupThenStop(orderGuard, "sigterm");
+        _ = CleanupThenStop(sigtermGuard, "sigterm");
     })
     : null;
-if (orderGuard.Enabled)
+if (orderGuard is { Enabled: true })
     Console.WriteLine($"Order guard:  ON (Trading:Guard) — portfolios {settings.Trading.Guard.Portfolios.Count}, allowed {string.Join(", ", settings.Trading.Guard.Allowed.Select(a => $"{a.Market}/{a.Area}"))}");
 var processor = new CommandProcessor(connections, recorder);
 var commands = new CommandLoop(processor, keepAliveWithoutInput: settings.Control.Enabled);
@@ -74,9 +71,9 @@ var commands = new CommandLoop(processor, keepAliveWithoutInput: settings.Contro
 var tasks = new List<Task>
 {
     pmd.RunAsync(cts.Token),
-    trading.RunAsync(cts.Token),
     commands.RunAsync(cts.Token),
 };
+if (trading is not null) tasks.Add(trading.RunAsync(cts.Token));
 
 // Optional connections run in the background; they can be opened/stopped later with 'conn pmd2|stomp open|stop'.
 if (settings.Pmd.SecondConnection) pmd2.Start(cts.Token);
@@ -84,7 +81,7 @@ if (settings.Stomp.Enabled) stomp.Start(cts.Token);
 
 if (settings.Control.Enabled)
 {
-    var control = new ControlServer(settings.Control, processor, recorder, connections, requestShutdown: cts.Cancel);
+    var control = new ControlServer(settings.Control, processor, recorder, connections, requestShutdown: cts.Cancel, environment: settings.Environment);
     tasks.Add(control.RunAsync(cts.Token));
 }
 

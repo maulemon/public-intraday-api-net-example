@@ -30,10 +30,11 @@ public sealed class ControlServer(
     CommandProcessor processor,
     FrameRecorder recorder,
     Connections connections,
-    Action requestShutdown)
+    Action requestShutdown,
+    string environment = "MemberTest")
 {
     private readonly PmdClient pmd = connections.Pmd;
-    private readonly TradingClient trading = connections.Trading;
+    private readonly TradingClient? trading = connections.Trading;
     private readonly ScenarioRunner _scenarios = new(processor, recorder, connections);
 
     private const int MaxLimit = 1000;
@@ -168,6 +169,7 @@ public sealed class ControlServer(
                 return (200, await EventsAsync(r, ct), null);
 
             case "orders":
+                if (trading is null) return (404, Json(new { error = TradingCommands.DisabledMessage }), null);
                 return (200, JsonArray(trading.Orders.All.OrderBy(o => o.OrderId).Select(recorder.Redactor.Order)), null);
 
             case "contracts":
@@ -178,6 +180,7 @@ public sealed class ControlServer(
 
             case "configuration":
             {
+                if (trading is null) return (404, Json(new { error = TradingCommands.DisabledMessage }), null);
                 var current = trading.Configuration.Current;
                 return (200, current is null ? "null" : Formatter.Format(recorder.Redactor.Configuration(current)), null);
             }
@@ -263,8 +266,10 @@ public sealed class ControlServer(
             local = connections.Stomp.LocalEndPoint, remote = connections.Stomp.RemoteEndPoint,
             subscriptions = connections.Stomp.Subscriptions, hooks = connections.Stomp.TestHooks,
         },
-        trading = new
+        environment,
+        trading = trading is null ? (object)new { enabled = false } : new
         {
+            enabled = true,
             connected = trading.IsConnected,
             wsSession = trading.WsSession,
             local = trading.LocalEndPoint,

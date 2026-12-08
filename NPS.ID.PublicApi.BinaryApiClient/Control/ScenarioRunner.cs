@@ -93,7 +93,7 @@ public sealed partial class ScenarioRunner(CommandProcessor processor, FrameReco
             ok,
             startSeq,
             endSeq,
-            wsSessions = new { pmd = connections.Pmd.WsSession, trd = connections.Trading.WsSession },
+            wsSessions = new { pmd = connections.Pmd.WsSession, trd = connections.Trading?.WsSession },
             durationMs = total.ElapsedMilliseconds,
             steps = steps.Select(s => new { line = s.Line, step = s.Text, ok = s.Ok, ms = s.Ms, detail = s.Detail }),
             markEndOk = end.Ok,

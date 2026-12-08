@@ -8,6 +8,30 @@ public class BinaryApiSettings
     /// <summary>Trading endpoint settings.</summary>
     public TradingSettings Trading { get; set; } = new();
 
+    /// <summary>Which Nord Pool environment this run is for: <c>MemberTest</c> (default) or <c>Production</c>. Production refuses trading.</summary>
+    public string Environment { get; set; } = "MemberTest";
+
+    /// <summary>
+    /// The startup rules, pure so tests can call them. Returns every violated rule (empty = valid):
+    /// required hosts and credentials, a known <see cref="Environment"/>, and no trading in Production.
+    /// </summary>
+    public IReadOnlyList<string> Validate()
+    {
+        var errors = new List<string>();
+        if (string.IsNullOrWhiteSpace(Pmd.Host))
+            errors.Add("BinaryApi:Pmd:Host must be set in appsettings.json");
+        if (Trading.Enabled && string.IsNullOrWhiteSpace(Trading.Host))
+            errors.Add("BinaryApi:Trading:Host must be set in appsettings.json");
+        if (string.IsNullOrWhiteSpace(Username) || string.IsNullOrWhiteSpace(Password))
+            errors.Add("BinaryApi:Username and BinaryApi:Password must be set in appsettings.json or appsettings.local.json");
+        var production = string.Equals(Environment, "Production", StringComparison.OrdinalIgnoreCase);
+        if (!production && !string.Equals(Environment, "MemberTest", StringComparison.OrdinalIgnoreCase))
+            errors.Add($"BinaryApi:Environment must be MemberTest or Production, not '{Environment}'");
+        if (production && Trading.Enabled)
+            errors.Add("Trading must be disabled in Production (set BinaryApi:Trading:Enabled=false)");
+        return errors;
+    }
+
     /// <summary>SSO token endpoint URL.</summary>
     public string SsoUrl { get; set; } = "";
 
@@ -225,6 +249,12 @@ public class PmdSettings
 
 public class TradingSettings
 {
+    /// <summary>
+    /// False = no TRD connection and no order guard; trading commands are refused with "Trading is disabled".
+    /// <c>Trading:Host</c> is then not required. Must be false when <c>Environment</c> is <c>Production</c>.
+    /// </summary>
+    public bool Enabled { get; set; } = true;
+
     /// <summary>WebSocket URL template with a {0} placeholder for the session id, e.g. wss://host/api/v2/{0}</summary>
     public string Host { get; set; } = "";
 

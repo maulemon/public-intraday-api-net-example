@@ -8,7 +8,7 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Connection;
 /// All connections of the client: the always-on PMD and TRD, plus the optional second PMD connection with the same
 /// user (PMD2, R-10) and the STOMP market-data recorder (R-11), which are opened and stopped at runtime.
 /// </summary>
-public sealed class Connections(PmdClient pmd, TradingClient trading, PmdClient pmd2, StompPmdClient stomp, CancellationToken appCt,
+public sealed class Connections(PmdClient pmd, TradingClient? trading, PmdClient pmd2, StompPmdClient stomp, CancellationToken appCt,
     LoginCounter? logins = null, OrderGuard? guard = null)
 {
     /// <summary>Order guard (R-42); disabled unless <c>Trading:Guard:Enabled</c>.</summary>
@@ -18,7 +18,8 @@ public sealed class Connections(PmdClient pmd, TradingClient trading, PmdClient 
     public LoginCounter? Logins { get; } = logins;
 
     public PmdClient Pmd { get; } = pmd;
-    public TradingClient Trading { get; } = trading;
+    /// <summary>Null when <c>Trading:Enabled</c> is false.</summary>
+    public TradingClient? Trading { get; } = trading;
     public PmdClient Pmd2 { get; } = pmd2;
     public StompPmdClient Stomp { get; } = stomp;
 
@@ -43,6 +44,6 @@ public sealed class Connections(PmdClient pmd, TradingClient trading, PmdClient 
 
     /// <summary>Silence episodes per connection (R-33): this WebSocket session and since start.</summary>
     public IReadOnlyDictionary<string, object> SilenceCounters() =>
-        new[] { (WebSocketConnection)Pmd, Trading, Pmd2, Stomp }.ToDictionary(c => c.LogPrefix,
+        new WebSocketConnection?[] { Pmd, Trading, Pmd2, Stomp }.OfType<WebSocketConnection>().ToDictionary(c => c.LogPrefix,
             c => (object)new { session = c.SilenceEpisodes.Session, total = c.SilenceEpisodes.Total });
 }

@@ -52,6 +52,7 @@ public static class SessionManifest
             },
             settings = new
             {
+                settings.Environment,
                 pmd = settings.Pmd,
                 trading = settings.Trading,
                 settings.SsoUrl,
