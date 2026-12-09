@@ -262,10 +262,10 @@ cmd_bapi() {
     fi
     for a in "$@"; do [[ "$a" == script=* ]] && refuse_trading "${a#script=}" script "$@"; done
   fi
-  local out j budget id tmp t0; t0=$(date +%s%N)
+  local out j budget id t0; t0=$(date +%s%N)
   out=$(BAPI_PRINT_REQUEST=1 bash "$BAPI" "$@") || exit 1
   j=$(sed -n 1p <<<"$out"); budget=$(sed -n 2p <<<"$out")
-  id="r$(date +%s%N)"; tmp=$(mktemp -d); trap "rm -rf '$tmp'" EXIT; cd "$tmp"
+  id="r$(date +%s%N)"; TMPD=$(mktemp -d); trap 'rc=$?; cd /; rm -rf "$TMPD" 2>/dev/null || true; exit $rc' EXIT; cd "$TMPD"
   printf '%s\n' "$j" >"$id.tmp"
   local s=(--account-name "$ST" --share-name "control-$e" --auth-mode login --enable-file-backup-request-intent)
   # best effort: never leave an unclaimed request that a later start would run unattended
@@ -279,18 +279,21 @@ cmd_bapi() {
          --destination-share "control-$e" --destination-path "requests/$id.json" \
          --source-share "control-$e" --source-path "requests/$id.tmp" -o json) \
     || { drop; die "copy start refused (ledger Q3: atomic placement unproven); no request was sent"; }
-  cst=$(tr -d '\n' <<<"$cp" | sed -n 's/.*"copy_status": *"\([A-Za-z]*\)".*/\1/p')
+  [ -z "${BINAPI_TIMING:-}" ] || echo "copy-start response: $(tr -s ' \n' ' ' <<<"$cp")" >&2
+  cst=$(sed -n 's/.*"status": *"\([A-Za-z]*\)".*/\1/p' <<<"$cp")   # Q3: copy start answers {"status":"success",...}
   local n=0
   while [ "$cst" != success ]; do
-    [[ "$cst" == failed || "$cst" == aborted || $n -ge 8 ]] && { drop; die "copy to requests/$id.json did not succeed (status '${cst:-unknown}', ledger Q3); no request was sent"; }
+    # the client may already have claimed the .json (.work/.done), so a missing .json is not a failure
+    if [ -n "$(az_ storage file list "${s[@]}" --path requests --prefix "$id.json" --query '[].name' -o tsv 2>/dev/null)" ]; then break; fi
+    [[ "$cst" == failed || "$cst" == aborted || $n -ge 8 ]] && { drop; die "copy to requests/$id.json did not succeed (status '${cst:-unknown}', ledger Q3); the request was not placed"; }
     sleep 0.5; n=$((n+1))
     cst=$(az_ storage file show "${s[@]}" --path "requests/$id.json" --query properties.copy.status -o tsv 2>/dev/null || true)
   done
   local deadline=$(( $(date +%s) + budget )) code
   while [ "$(date +%s)" -le "$deadline" ]; do
     rm -f "$id.status"   # not found = still pending
-    if az_ storage file download "${s[@]}" --path "responses/$id.status" --dest "$id.status" --no-progress -o none 2>/dev/null && [ -s "$id.status" ]; then
-      az_ storage file download "${s[@]}" --path "responses/$id.out" --dest "$id.out" --no-progress -o none         || { echo "binapi-az: response $id.status exists but $id.out could not be downloaded" >&2; exit 1; }
+    if az_ storage file download "${s[@]}" --path "responses/$id.status" --dest . --no-progress -o none 2>/dev/null && [ -s "$id.status" ]; then
+      az_ storage file download "${s[@]}" --path "responses/$id.out" --dest . --no-progress -o none         || { echo "binapi-az: response $id.status exists but $id.out could not be downloaded" >&2; exit 1; }
       code=$(tr -d '\r\n ' <"$id.status")
       cat "$id.out"; echo
       echo "STATUS:$code" >&2

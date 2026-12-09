@@ -14,10 +14,10 @@ $worst = 0
 foreach ($e in $(if ($Env -eq 'all') { 'mt', 'prod' } else { $Env })) {
     $rc = Invoke-BinApiAz status $e
     if ($rc -gt $worst) { $worst = $rc }
-    if ($rc -ne 0) { continue }
-    $app = "ca-binapi-$e"
+    $app = "ca-binapi-$e"   # the metrics block is printed even when status failed (e.g. the client does not answer)
     $info = az containerapp show -n $app -g $script:Rg --subscription $script:Sub --only-show-errors `
         --query '{id:id, cpu:properties.template.containers[0].resources.cpu, mem:properties.template.containers[0].resources.memory}' -o json | ConvertFrom-Json
+    if (-not $info) { continue }
     $m = az monitor metrics list --resource $info.id --subscription $script:Sub --only-show-errors --metric UsageNanoCores WorkingSetBytes `
         --interval PT5M --offset 30m --aggregation Average Maximum -o json | ConvertFrom-Json
     $r = az monitor metrics list --resource $info.id --subscription $script:Sub --only-show-errors --metric RestartCount `
