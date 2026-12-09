@@ -1,0 +1,12 @@
+**/appsettings.local.json
+**/bin
+**/obj
+**/sessions
+**/control
+**/requests
+**/responses
+**/artifacts
+# repo-root tools/ only (FakePmdServer ...); NPS.ID.PublicApi.BinaryApiClient/tools/ is embedded by the csproj
+/tools
+.git
+.claude
