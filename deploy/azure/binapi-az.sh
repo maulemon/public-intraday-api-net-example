@@ -248,7 +248,8 @@ subst_vars() {
 }
 
 # One bapi.sh-compatible request over the Azure Files share control-<env>. Few az calls: each costs 2-4 s (AC5).
-# Q3 (unproven): <id>.tmp is uploaded, copied server-side to <id>.json (the client only claims *.json), then deleted.
+# Q3 (S7): <id>.tmp is uploaded, copied server-side to <id>.json (the client only claims *.json), then deleted. The copy is
+# synchronous ("status":"success") and the client claims the .json within about 1 s.
 # BINAPI_TIMING=1 prints the total ms on stderr.
 cmd_bapi() {
   local e=${1:-}; env_ok "$e"; shift; [ $# -ge 1 ] || die "usage: bapi <mt|prod> <bapi.sh arguments>"

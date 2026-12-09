@@ -10,7 +10,11 @@ the script, and the agent guide `NPS.ID.PublicApi.BinaryApiClient/AGENTS.md` sec
   (scale is a fixed 1/1); proof: `replica list` empty.
 - `bapi <env> ...` reuses the repo's `bapi.sh` request building (`BAPI_PRINT_REQUEST=1`), so the arguments are the same.
   It writes `requests/<id>.tmp` on the share `control-<env>`, copies it server-side to `<id>.json`, deletes the `.tmp`.
-  **Q3 is unproven:** whether that copy is atomic for the client's poll is first tested in S7.
+  Q3 (S7): the copy answers `"status": "success"` at once and the client claims the `.json` within about 1 s, so a
+  missing `.json` is not a failure. A call takes about 20-35 s per call (measured 19-36 s; each az start costs 2-4 s on Windows): batch steps with
+  `run <file>` (its content is sent; `file=` is refused). `BINAPI_TIMING=1` prints the total.
+- `build` uploads a `git archive HEAD` export (committed code only). The auto-stop job (`autostop-job.bicep`) stops apps
+  through the stop API at the first hourly :07 run after `stopAt` (up to about 1 h late) and removes `stopAt` once Stopped.
 
 `pull <env> [session|latest] [pattern]`: the pattern is a glob on the path inside the session folder (default `*`; e.g. `pmd-*.gz`, `schema/*`). `*.gz` files are fetched in one batch, the rest blob by blob (directory blobs skipped); files are overwritten; a failed list or no match fails.
 

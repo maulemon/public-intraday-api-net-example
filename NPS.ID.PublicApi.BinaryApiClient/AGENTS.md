@@ -645,6 +645,11 @@ with BPMD + STOMP market data only: `Trading:Enabled=false`. **Never trade there
 
 On Windows, `deploy/azure/Start-BinApi.ps1`, `Stop-BinApi.ps1` and `Get-BinApiStatus.ps1` wrap `start`, `stop` and `status` (same rules).
 
+**`bapi` notes**
+- A call takes about 20-35 s per call (measured 19-36 s; each az CLI start costs 2-4 s on Windows; the limit is 60 s): batch steps with `run`. `BINAPI_TIMING=1` prints the total.
+- `exec mark` replies `sent: []`: marks are recorded, not sent.
+- `file=` is refused: send the content with `run <file>`.
+
 **Approval (A24):** `deploy`, `build` and `start` change Azure and cost money: only with Mau's explicit go. `stop`,
 `status`, `logs`, `pull` and non-trading `bapi` are always allowed.
 
@@ -657,6 +662,9 @@ Azure deltas as `BinaryApi__…` env vars (folders, rotation, upload, credential
 types subscriptions: the startup commands run on the first `connected` (§5). Check `startup.commands` `done`.
 
 **Limits and behaviour**
+- `build` uploads a `git archive HEAD` export: committed code only.
+- The auto-stop job acts at the first hourly :07 run after `stopAt`, so up to about 1 h late (S9: `stopAt` 12:03:45, the job ran 12:07-12:08, Stopped at 12:09).
+- `startup.commands` may already be gone from memory and from the local disk (uploaded, then deleted): use `pull` and grep, or `logs`.
 - `events` with `source=disk` reads the container's local disk, which holds only the segments not yet uploaded
   (`DeleteLocalAfterUpload`): older ranges are missing. For history, `pull`.
 - A STOMP login that keeps failing gives up after 10 attempts (`connection.given-up`), by design; restart with

@@ -1,4 +1,5 @@
-// Hourly job: stops an app (stop API) once its stopAt tag (ISO-8601 UTC) has passed, then removes the tag (A14).
+// Hourly job (cron '7 * * * *', at :07): STOPS an app through the stop API once its stopAt tag (ISO-8601 UTC) has passed,
+// and removes the tag only after the app reads runningStatus Stopped (A14). It does not scale anything.
 param location string
 param tags object
 param environmentId string
