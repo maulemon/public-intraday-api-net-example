@@ -12,6 +12,13 @@ the script, and the agent guide `NPS.ID.PublicApi.BinaryApiClient/AGENTS.md` sec
   It writes `requests/<id>.tmp` on the share `control-<env>`, copies it server-side to `<id>.json`, deletes the `.tmp`.
   **Q3 is unproven:** whether that copy is atomic for the client's poll is first tested in S7.
 
+## PowerShell wrappers (Windows)
+
+Thin wrappers that call `binapi-az.sh` through Git Bash (all guards stay in the script; they pass its exit code on):
+`Start-BinApi.ps1 -Env mt|prod [-Days N | -Minutes N]` (default 1 day; then `status`; supports `-WhatIf`; needs Mau's go),
+`Stop-BinApi.ps1 -Env mt|prod|all` (`-WhatIf` too), `Get-BinApiStatus.ps1 [-Env mt|prod|all]` (status plus CPU, memory and
+restarts of the last 30 minutes next to the configured limits; read-only). Shared helper: `BinApi-Common.ps1`.
+
 ## Queries (`queries/`)
 
 `npq8_revision_gaps.sql`: revision +1 / gap / not increasing per area, straight from the pulled `pmd-*.ndjson(.gz)`.

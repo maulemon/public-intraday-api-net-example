@@ -643,6 +643,8 @@ with BPMD + STOMP market data only: `Trading:Enabled=false`. **Never trade there
 | `binapi-az.sh stop <env>` | stop API, waits for Stopped and an empty `replica list`, removes `stopAt`; always allowed |
 | `binapi-az.sh deploy [--infra-only] [--what-if-only]`, `build` | **need Mau's go.** Both refuse while an app runs (`runningStatus` not Stopped, or a replica) and always end with the apps stopped (a create or update may start them); `build` also with uncommitted changes (image tag = commit) |
 
+On Windows, `deploy/azure/Start-BinApi.ps1`, `Stop-BinApi.ps1` and `Get-BinApiStatus.ps1` wrap `start`, `stop` and `status` (same rules).
+
 **Approval (A24):** `deploy`, `build` and `start` change Azure and cost money: only with Mau's explicit go. `stop`,
 `status`, `logs`, `pull` and non-trading `bapi` are always allowed.
 

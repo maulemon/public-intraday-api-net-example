@@ -182,7 +182,7 @@ cmd_start() {
     die "prod hosts are still $PLACEHOLDER_HOST (D-PRODURL); refusing to start"
   fi
   id=$(show "$e" id)
-  az_ tag update --resource-id "$id" --operation Merge --tags "stopAt=$stop" -o none   # Merge keeps the other tags
+  MSYS_NO_PATHCONV=1 az_ tag update --resource-id "$id" --operation Merge --tags "stopAt=$stop" -o none   # Merge keeps the other tags
   local i rs=""
   [[ "$(rstatus "$e")" == Running ]] || app_post "$e" start "$id"
   for i in $(seq 36); do
@@ -197,7 +197,8 @@ cmd_stop() {
   local e=${1:-}; env_ok "$e"; need_app "$e"
   if [[ "$(rstatus "$e")" == Stopped ]]; then wait_stopped "$e" || exit 1; else post_stop_wait "$e" || exit 1; fi
   local t; t=$(show "$e" tags.stopAt)
-  [[ -z "$t" || "$t" == None ]] || az_ tag update --resource-id "$(show "$e" id)" --operation Delete --tags stopAt -o none
+  [[ -z "$t" || "$t" == None ]] || MSYS_NO_PATHCONV=1 az_ tag update --resource-id "$(show "$e" id)" --operation Delete --tags stopAt -o none \
+    || die "$(app "$e") is Stopped but removing the stopAt tag failed; remove it by hand"
   echo "[stop] $(app "$e") Stopped, 0 replicas"
 }
 
@@ -308,7 +309,7 @@ cmd_pull() {
   local e=${1:-} s=${2:-latest} pat=${3:-*}; env_ok "$e"
   local b=(--account-name "$ST" --auth-mode login)
   if [ "$s" = latest ]; then
-    s=$(az_ storage blob list "${b[@]}" -c recordings --prefix "env=$e/host=azure/session=" --delimiter / --query '[].name' -o tsv \
+    s=$(MSYS_NO_PATHCONV=1 az_ storage blob list "${b[@]}" -c recordings --prefix "env=$e/host=azure/session=" --delimiter / --query '[].name' -o tsv \
         | tr -d '\r' | sed 's|/$||; s|.*session=||' | sort | tail -1)
     [ -n "$s" ] || die "no sessions under env=$e/host=azure"
   fi
