@@ -8,7 +8,7 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Recording;
 /// would pass 3 MiB). The offset moves only after the append succeeded. <c>session.json</c> and <c>schema/*</c> go up
 /// once, plain. No resume state: a new process is a new session. Not thread-safe: serialise callers (see UploadService).
 /// </summary>
-public sealed class BlobUploader(string sessionDirectory, IAppendTarget target, string prefix, int sliceBytes = 8 * 1024 * 1024)
+public sealed class BlobUploader(string sessionDirectory, IAppendTarget target, string prefix, int sliceBytes = 8 * 1024 * 1024, Func<DateTime>? utcNow = null)
 {
     /// <summary>The append-blob block limit is 4 MiB; stay below it.</summary>
     public const int MaxCompressedBytes = 3 * 1024 * 1024;
@@ -16,6 +16,17 @@ public sealed class BlobUploader(string sessionDirectory, IAppendTarget target, 
     private readonly string _root = $"{prefix.Trim('/')}/session={Path.GetFileName(Path.TrimEndingDirectorySeparator(sessionDirectory))}";
     private readonly Dictionary<string, long> _offsets = new();
     private readonly HashSet<string> _uploaded = new();
+    // An append that threw may still have been committed (timeout). Its exact raw range is re-sent first, so the same gzip
+    // member goes out again and the target's position check recognises the earlier commit.
+    private readonly Dictionary<string, (long Offset, int Length)> _failed = new();
+    private readonly Func<DateTime> _now = utcNow ?? (() => DateTime.UtcNow);
+    private DateTime _consoleSentAt = DateTime.MinValue;
+
+    /// <summary>console.log is appended at most this often (it never rotates, so it would hit the block limit first).</summary>
+    public static readonly TimeSpan ConsoleInterval = TimeSpan.FromSeconds(60);
+
+    /// <summary>True when the last <see cref="TickAsync(bool)"/> failed on a <c>*.ndjson</c> file (the failures that matter for back-off).</summary>
+    public bool NdjsonFailed { get; private set; }
 
     /// <summary>Compressed bytes appended so far.</summary>
     public long BytesSent { get; private set; }
@@ -34,15 +45,29 @@ public sealed class BlobUploader(string sessionDirectory, IAppendTarget target, 
     public void Forget(string fileName) => _offsets.Remove(fileName);
 
     /// <summary>Runs one pass over every tracked file. Continues past a failing file, then rethrows the first failure.</summary>
-    public async Task TickAsync()
+    public Task TickAsync() => TickAsync(false);
+
+    /// <summary><paramref name="force"/> also sends console.log now (final pass).</summary>
+    public async Task TickAsync(bool force)
     {
+        NdjsonFailed = false;
         Exception? first = null;
         var names = Directory.EnumerateFiles(sessionDirectory)
             .Select(Path.GetFileName).OfType<string>()
             .Where(n => n.EndsWith(".ndjson", StringComparison.Ordinal) || n == "console.log").Order().ToList();
         foreach (var name in names)
         {
-            try { await FlushAsync(name); } catch (Exception ex) { first ??= ex; }
+            if (name == "console.log")
+            {
+                if (!force && _now() - _consoleSentAt < ConsoleInterval) continue;
+                _consoleSentAt = _now();
+            }
+            try { await FlushAsync(name); }
+            catch (Exception ex)
+            {
+                first ??= ex;
+                NdjsonFailed |= name.EndsWith(".ndjson", StringComparison.Ordinal);
+            }
         }
         try { await UploadOnceFilesAsync(); } catch (Exception ex) { first ??= ex; }
         if (first is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(first).Throw();
@@ -54,6 +79,16 @@ public sealed class BlobUploader(string sessionDirectory, IAppendTarget target, 
         var path = Path.Combine(sessionDirectory, fileName);
         if (!File.Exists(path)) return;
         // Bounded memory: read raw slices of ~sliceBytes (grown only for a longer line), so a backlog after an outage drains.
+        if (_failed.TryGetValue(fileName, out var f))
+        {
+            var again = new byte[f.Length];
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                fs.Seek(f.Offset, SeekOrigin.Begin);
+                fs.ReadExactly(again);
+            }
+            await AppendLinesAsync($"{_root}/{fileName}.gz", again, fileName, f.Offset);
+        }
         var size = sliceBytes;
         while (true)
         {
@@ -93,7 +128,9 @@ public sealed class BlobUploader(string sessionDirectory, IAppendTarget target, 
             await AppendLinesAsync(blob, lines[mid..], fileName, offset + mid);
             return;
         }
-        await target.AppendAsync(blob, member);
+        try { await target.AppendAsync(blob, member); }
+        catch { _failed[fileName] = (offset, lines.Length); throw; }
+        _failed.Remove(fileName);
         BytesSent += member.Length;
         _offsets[fileName] = offset + lines.Length;
     }

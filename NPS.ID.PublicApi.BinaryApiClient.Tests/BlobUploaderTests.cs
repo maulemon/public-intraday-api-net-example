@@ -44,6 +44,102 @@ public sealed class BlobUploaderTests : IDisposable
 
     private static byte[] Concat(IEnumerable<byte[]> parts) => parts.SelectMany(p => p).ToArray();
 
+    /// <summary>Commits the data, then throws once (a timeout after the server accepted the append). Rejects a different member at the old position like the 412 check.</summary>
+    private sealed class CommitThenThrowTarget : IAppendTarget
+    {
+        public bool ThrowAfterCommitOnce = true;
+        public bool FailPlain;
+        public readonly List<byte[]> Blob = new();
+        private int _committedLen;
+
+        public Task AppendAsync(string blobName, ReadOnlyMemory<byte> data)
+        {
+            if (FailPlain) throw new IOException("plain");
+            var d = data.ToArray();
+            // Same position as a previous committed attempt: only the identical member counts as "already appended".
+            if (Blob.Count > 0 && _lastFailedCommit is { } last && last.SequenceEqual(d)) { _lastFailedCommit = null; return Task.CompletedTask; }
+            Blob.Add(d);
+            _committedLen += d.Length;
+            if (ThrowAfterCommitOnce) { ThrowAfterCommitOnce = false; _lastFailedCommit = d; throw new TimeoutException("timeout"); }
+            return Task.CompletedTask;
+        }
+
+        private byte[]? _lastFailedCommit;
+        public Task UploadOnceAsync(string blobName, Stream data) => Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task TimedOutButCommittedAppendIsNotDuplicatedWhenTheFileGrew()
+    {
+        var t = new CommitThenThrowTarget();
+        var up = new BlobUploader(_dir, t, "p");
+        var path = Path.Combine(_dir, "pmd-0001.ndjson");
+        File.WriteAllText(path, "l1\nl2\n");
+        await Assert.ThrowsAsync<TimeoutException>(up.TickAsync);
+        File.AppendAllText(path, "l3\nl4\n"); // the recorder kept writing
+        await up.TickAsync();
+        await up.TickAsync();
+        Assert.Equal(File.ReadAllText(path), System.Text.Encoding.UTF8.GetString(Concat(t.Blob.Select(Gunzip))));
+        Assert.Equal(2, t.Blob.Count); // the retried member was recognised, not sent as a bigger one
+    }
+
+    [Fact]
+    public async Task PlainFailureLosesNothing()
+    {
+        var t = new CommitThenThrowTarget { ThrowAfterCommitOnce = false, FailPlain = true };
+        var up = new BlobUploader(_dir, t, "p");
+        var path = Path.Combine(_dir, "pmd-0001.ndjson");
+        File.WriteAllText(path, "l1\n");
+        await Assert.ThrowsAsync<IOException>(up.TickAsync);
+        File.AppendAllText(path, "l2\n");
+        t.FailPlain = false;
+        await up.TickAsync();
+        await up.TickAsync();
+        Assert.Equal("l1\nl2\n", System.Text.Encoding.UTF8.GetString(Concat(t.Blob.Select(Gunzip))));
+    }
+
+    [Fact]
+    public async Task ConsoleLogIsThrottledAndItsFailureDoesNotFlagNdjson()
+    {
+        var now = new DateTime(2026, 12, 9, 10, 0, 0, DateTimeKind.Utc);
+        var t = new FakeTarget();
+        var up = new BlobUploader(_dir, t, "p", utcNow: () => now);
+        var path = Path.Combine(_dir, "console.log");
+        File.WriteAllText(path, "a\n");
+        await up.TickAsync();
+        File.AppendAllText(path, "b\n");
+        now += TimeSpan.FromSeconds(30);
+        await up.TickAsync();
+        Assert.Single(t.Appends);
+        now += TimeSpan.FromSeconds(31);
+        await up.TickAsync();
+        Assert.Equal(2, t.Appends.Count);
+        File.AppendAllText(path, "c\n");
+        await up.TickAsync(true); // final pass ignores the throttle
+        Assert.Equal(3, t.Appends.Count);
+
+        File.AppendAllText(path, "d\n");
+        now += TimeSpan.FromSeconds(61);
+        t.Fail = true;
+        await Assert.ThrowsAsync<IOException>(up.TickAsync);
+        Assert.False(up.NdjsonFailed);
+        File.WriteAllText(Path.Combine(_dir, "pmd-0001.ndjson"), "x\n");
+        now += TimeSpan.FromSeconds(61);
+        await Assert.ThrowsAsync<IOException>(up.TickAsync);
+        Assert.True(up.NdjsonFailed);
+    }
+
+    [Fact]
+    public void GzipOfTheSameInputIsDeterministic()
+    {
+        var data = System.Text.Encoding.UTF8.GetBytes(string.Concat(Enumerable.Range(0, 500).Select(i => $"line {i}\n")));
+        var a = new MemoryStream();
+        var b = new MemoryStream();
+        foreach (var ms in new[] { a, b })
+            using (var gz = new GZipStream(ms, CompressionLevel.Optimal, leaveOpen: true)) gz.Write(data);
+        Assert.Equal(a.ToArray(), b.ToArray());
+    }
+
     [Fact]
     public async Task OffsetAdvancesOnlyOnSuccess()
     {
@@ -66,7 +162,7 @@ public sealed class BlobUploaderTests : IDisposable
     {
         var t = new FakeTarget();
         var up = new BlobUploader(_dir, t, "p");
-        var path = Path.Combine(_dir, "console.log");
+        var path = Path.Combine(_dir, "pmd-0001.ndjson");
         File.WriteAllText(path, "one\ntw");
         await up.TickAsync();
         Assert.Equal("one\n", System.Text.Encoding.UTF8.GetString(Gunzip(t.Appends.Single().Data)));

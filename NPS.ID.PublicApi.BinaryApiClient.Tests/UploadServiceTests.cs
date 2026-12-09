@@ -87,6 +87,18 @@ public sealed class UploadServiceTests : IDisposable
         Assert.Equal(1, t.Appends);
     }
 
+    [Fact]
+    public async Task ConsoleLogFailureIsRecordedButDoesNotBackOff()
+    {
+        var (svc, t, events) = Make();
+        File.WriteAllText(Path.Combine(_dir, "console.log"), "a\n");
+        t.Fail = true;
+        Assert.True(await svc.PassAsync()); // true = no back-off
+        Assert.Contains(events, e => e.Type == "upload.error");
+        File.WriteAllText(Path.Combine(_dir, "pmd-0001.ndjson"), "x\n");
+        Assert.False(await svc.PassAsync());
+    }
+
     private sealed class HangingTarget : IAppendTarget
     {
         public Task AppendAsync(string blobName, ReadOnlyMemory<byte> data) => new TaskCompletionSource().Task;

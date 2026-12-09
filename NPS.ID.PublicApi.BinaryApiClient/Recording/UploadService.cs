@@ -63,23 +63,26 @@ public sealed class UploadService
     public async Task StopAsync(TimeSpan? cap = null)
     {
         _cts?.Cancel();
-        try { await PassAsync().WaitAsync(cap ?? TimeSpan.FromSeconds(10)); } catch (TimeoutException) { }
+        try { await PassAsync(true).WaitAsync(cap ?? TimeSpan.FromSeconds(10)); } catch (TimeoutException) { }
     }
 
-    /// <summary>One serialised pass: upload everything new, then finish the rotated segments. True when nothing failed.</summary>
-    public async Task<bool> PassAsync()
+    /// <summary>One serialised pass: upload everything new, then finish the rotated segments. False when a <c>*.ndjson</c> file or a segment failed (back off).</summary>
+    public Task<bool> PassAsync() => PassAsync(false);
+
+    private async Task<bool> PassAsync(bool final)
     {
         await _gate.WaitAsync();
         try
         {
             while (_closed.TryDequeue(out var name)) _pending.Add(name);
             string? failure = null;
-            try { await _uploader.TickAsync(); } catch (Exception ex) { failure = ex.Message; }
-            try { FinishSegments(); } catch (Exception ex) { failure ??= ex.Message; }
+            try { await _uploader.TickAsync(final); } catch (Exception ex) { failure = ex.Message; }
+            var backOff = _uploader.NdjsonFailed;
+            try { FinishSegments(); } catch (Exception ex) { failure ??= ex.Message; backOff = true; }
             if (failure is null) { _lastOk = DateTime.UtcNow; return true; }
             _lastError = failure;
             if (++_errors <= MaxLoggedErrors) _record("upload.error", new { message = failure, errors = _errors });
-            return false;
+            return !backOff; // a console.log or once-file failure is recorded but does not slow the *.ndjson files down
         }
         finally { _gate.Release(); }
     }
