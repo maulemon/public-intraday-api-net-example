@@ -6,7 +6,7 @@ param identityPrincipalId string
 
 var kvName = 'kv-np-binary-poc'
 var secretsOfficer = 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7'
-var secretsUser = '4633458b-17de-40ea-b055-9f3d0b3cd1e8'
+var secretsUser = '4633458b-17de-408a-b874-0445c86b69e6'
 
 resource kv 'Microsoft.KeyVault/vaults@2025-05-01' = {
   name: kvName
