@@ -15,7 +15,7 @@ az containerapp list -g "$RG" --subscription "$SUB" --only-show-errors \
   if [[ ! "$stopAt" > "$now" ]]; then
     echo "stopping $name (stopAt $stopAt, now $now)"
     az containerapp update -n "$name" -g "$RG" --subscription "$SUB" --only-show-errors \
-      --min-replicas 0 --max-replicas 0 -o none
+      --min-replicas 0 --max-replicas 1 -o none
     az tag update --resource-id "$id" --operation Delete --tags stopAt --only-show-errors -o none
   fi
 done

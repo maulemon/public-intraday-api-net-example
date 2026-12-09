@@ -3,7 +3,7 @@
 #   binapi-az.sh deploy [--infra-only] [--what-if-only]   Bicep what-if, then deploy (keeps each app's current image)
 #   binapi-az.sh build                                    az acr build + point both apps at the new image
 #   binapi-az.sh start <mt|prod> [days=N|minutes=N]       stopAt tag, then min = max = 1 (default days=7)
-#   binapi-az.sh stop <mt|prod>                           min = max = 0, remove stopAt
+#   binapi-az.sh stop <mt|prod>                           min 0 / max 1 (no replica), remove stopAt
 #   binapi-az.sh status <mt|prod>                         replicas, image, stopAt, then the client's own status
 #   binapi-az.sh logs <mt|prod> [--follow]
 #   binapi-az.sh bapi <mt|prod> <bapi.sh arguments...>    same arguments, output and exit codes as bapi.sh
@@ -34,12 +34,12 @@ show() { az_ containerapp show -n "$(app "$1")" -g "$RG" --query "$2" -o tsv; }
 
 # Q7: a re-deploy or image change must never meet a running app.
 refuse_if_running() {
-  local e mn mx n
+  local e mn n
   for e in mt prod; do
     exists "$e" || continue
-    mn=$(show "$e" properties.template.scale.minReplicas); mx=$(show "$e" properties.template.scale.maxReplicas)
+    mn=$(show "$e" properties.template.scale.minReplicas)
     n=$(az_ containerapp replica list -n "$(app "$e")" -g "$RG" --query 'length(@)' -o tsv)
-    [[ "$mn" == 0 && "$mx" == 0 && "$n" == 0 ]] || die "$(app "$e") is running or scalable (min=$mn max=$mx replicas=$n); run: binapi-az.sh stop $e"
+    [[ "$mn" == 0 && "$n" == 0 ]] || die "$(app "$e") is running (min=$mn replicas=$n); run: binapi-az.sh stop $e"
   done
 }
 
@@ -100,10 +100,10 @@ cmd_start() {
 
 cmd_stop() {
   local e=${1:-}; env_ok "$e"; need_app "$e"
-  az_ containerapp update -n "$(app "$e")" -g "$RG" --min-replicas 0 --max-replicas 0 -o none
+  az_ containerapp update -n "$(app "$e")" -g "$RG" --min-replicas 0 --max-replicas 1 -o none
   local t; t=$(show "$e" tags.stopAt)
   [[ -z "$t" || "$t" == None ]] || az_ tag update --resource-id "$(show "$e" id)" --operation Delete --tags stopAt -o none
-  echo "[stop] $(app "$e") at 0/0"
+  echo "[stop] $(app "$e") min 0 / max 1 (no replica; proof: replica list empty)"
 }
 
 cmd_status() {

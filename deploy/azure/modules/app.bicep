@@ -1,4 +1,4 @@
-// One Container App per env (A1, A34). Held at 0 replicas: `binapi-az.sh start` scales it.
+// One Container App per env (A1, A34). Held stopped (min 0, max 1, no scale rules): `binapi-az.sh start` scales it.
 param location string
 param tags object
 @allowed(['mt', 'prod'])
@@ -87,7 +87,7 @@ resource app 'Microsoft.App/containerApps@2025-01-01' = {
           ]
         }
       ]
-      scale: { minReplicas: 0, maxReplicas: 0 }
+      scale: { minReplicas: 0, maxReplicas: 1 } // stopped = 0/1, no rules: nothing wakes it
       volumes: [
         { name: 'control', storageType: 'AzureFile', storageName: 'control-${envName}' }
         { name: 'data', storageType: 'EmptyDir' }
