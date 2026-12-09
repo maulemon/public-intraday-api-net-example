@@ -1,2 +1,4 @@
 # Shell scripts must keep LF line endings (bash on Windows and Linux)
 *.sh text eol=lf
+# Bicep files embed bash scripts (autostop job): keep LF
+*.bicep text eol=lf

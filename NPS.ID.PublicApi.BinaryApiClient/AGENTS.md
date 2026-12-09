@@ -629,19 +629,19 @@ tools/session6.sh stop                                               # control/S
 
 ## 15. Running in Azure
 
-The same client runs headless in Azure Container Apps (`ca-binapi-mt`, `ca-binapi-prod`, stopped unless started: min 0 / max 1, no replica),
+The same client runs headless in Azure Container Apps (`ca-binapi-mt`, `ca-binapi-prod`, stopped unless started: `runningStatus` Stopped via the stop API, scale fixed at 1/1; proof: `replica list` empty),
 with BPMD + STOMP market data only: `Trading:Enabled=false`. **Never trade there.** Everything goes through
 `deploy/azure/binapi-az.sh` (Git Bash; code and Bicep in `deploy/azure/`, see its README).
 
 | Command | Effect |
 |---|---|
-| `binapi-az.sh status <mt\|prod>` | replicas, image, `stopAt`; then the client's `status` when it runs |
+| `binapi-az.sh status <mt\|prod>` | `runningStatus`, replicas, image, `stopAt`; then the client's `status` when it runs |
 | `binapi-az.sh bapi <env> <bapi.sh args…>` | same arguments, output (stdout body, `STATUS:<code>` on stderr) and exit codes (0/1/2) as `bapi.sh`, over the share `control-<env>`. `run <file>` sends the content. `evidence` is refused: pull, then `extract_evidence.py`. Trading lines in `exec` or a script are refused |
 | `binapi-az.sh logs <env> [--follow]` | console output of the replica |
 | `binapi-az.sh pull <env> [session\|latest] [pattern]` | downloads the recording from Blob (default `latest`, all files) |
-| `binapi-az.sh start <env> [days=N\|minutes=N]` | **needs Mau's go.** `stopAt` tag (UTC, default 7 days), then 1 replica. A job stops the app (min 0 / max 1) after `stopAt` (checked hourly at :07). `prod` refuses while its hosts are `TODO-D-PRODURL` |
-| `binapi-az.sh stop <env>` | min 0 / max 1 (no replica; proof: `replica list` empty), removes `stopAt`; always allowed |
-| `binapi-az.sh deploy [--infra-only] [--what-if-only]`, `build` | **need Mau's go.** Both refuse while an app runs; `build` also with uncommitted changes (image tag = commit) |
+| `binapi-az.sh start <env> [days=N\|minutes=N]` | **needs Mau's go.** `stopAt` tag (UTC, default 7 days), then the start API. A job stops the app after `stopAt` (checked hourly at :07). `prod` refuses while its hosts are `TODO-D-PRODURL` |
+| `binapi-az.sh stop <env>` | stop API, waits for Stopped and an empty `replica list`, removes `stopAt`; always allowed |
+| `binapi-az.sh deploy [--infra-only] [--what-if-only]`, `build` | **need Mau's go.** Both refuse while an app runs (`runningStatus` not Stopped, or a replica) and always end with the apps stopped (a create or update may start them); `build` also with uncommitted changes (image tag = commit) |
 
 **Approval (A24):** `deploy`, `build` and `start` change Azure and cost money: only with Mau's explicit go. `stop`,
 `status`, `logs`, `pull` and non-trading `bapi` are always allowed.

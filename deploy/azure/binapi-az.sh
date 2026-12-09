@@ -2,9 +2,9 @@
 # Operate the Binary API client hosted in Azure Container Apps (PDDEV-11114). Run from Git Bash; needs az, python, git.
 #   binapi-az.sh deploy [--infra-only] [--what-if-only]   Bicep what-if, then deploy (keeps each app's current image)
 #   binapi-az.sh build                                    az acr build + point both apps at the new image
-#   binapi-az.sh start <mt|prod> [days=N|minutes=N]       stopAt tag, then min = max = 1 (default days=7)
-#   binapi-az.sh stop <mt|prod>                           min 0 / max 1 (no replica), remove stopAt
-#   binapi-az.sh status <mt|prod>                         replicas, image, stopAt, then the client's own status
+#   binapi-az.sh start <mt|prod> [days=N|minutes=N]       stopAt tag, then the start API (default days=7)
+#   binapi-az.sh stop <mt|prod>                           stop API, wait until Stopped, remove stopAt
+#   binapi-az.sh status <mt|prod>                         runningStatus, replicas, image, stopAt, then the client's own status
 #   binapi-az.sh logs <mt|prod> [--follow]
 #   binapi-az.sh bapi <mt|prod> <bapi.sh arguments...>    same arguments, output and exit codes as bapi.sh
 #   binapi-az.sh pull <mt|prod> [session|latest] [file-pattern]
@@ -27,19 +27,101 @@ die() { echo "binapi-az: $*" >&2; exit 1; }
 az_() { az "$@" --subscription "$SUB" --only-show-errors; }
 app() { echo "ca-binapi-$1"; }
 env_ok() { [[ "${1:-}" == mt || "${1:-}" == prod ]] || die "environment must be mt or prod"; }
-exists() { [ "$(az_ containerapp list -g "$RG" --query "[?name=='$(app "$1")'] | length(@)" -o tsv)" = 1 ]; }
+exists() { local n; n=$(az_ containerapp list -g "$RG" --query "[?name=='$(app "$1")'] | length(@)" -o tsv) || die "az containerapp list failed"; [ "$n" = 1 ]; }
+# "app does not exist" = ResourceNotFound / ResourceGroupNotFound that names ca-binapi-<env>; nothing else counts. $1 env, $2 text.
+not_found() { grep -qE "ResourceNotFound|ResourceGroupNotFound" <<<"$2" && grep -q "$(app "$1")" <<<"$2"; }
 need_app() { exists "$1" || die "$(app "$1") is not deployed yet (run: binapi-az.sh deploy)"; }
 # $1 env, $2 JMESPath on the app; prints tsv
 show() { az_ containerapp show -n "$(app "$1")" -g "$RG" --query "$2" -o tsv; }
 
-# Q7: a re-deploy or image change must never meet a running app.
+# Stopped = runningStatus Stopped (stop API; scale is a constant 1/1, Q-S7-3); proof = empty replica list.
+rstatus() { show "$1" properties.runningStatus; }
+nrep() { az_ containerapp replica list -n "$(app "$1")" -g "$RG" --query 'length(@)' -o tsv; }
+# $1 env, $2 start|stop, $3 app id (optional). Prints a short result; returns az's status.
+app_post() {
+  local id=${3:-} r rc=0
+  [ -n "$id" ] || id=$(show "$1" id) || { echo "[$2] cannot read the id of $(app "$1")" >&2; return 1; }
+  r=$(az_ rest --method post --url "https://management.azure.com$id/$2?api-version=2024-03-01" -o json 2>&1) || rc=$?
+  echo "[$2] POST $2 $(app "$1"): $([ $rc = 0 ] && echo ok || echo "failed: ${r:0:200}")"; return $rc
+}
+# Needs two readings of Stopped + 0 replicas, BINAPI_CONFIRM s (10) apart; BINAPI_POLL s (5) between others.
+# $2 = 1: re-send the stop POST on every poll that does not read Stopped. $3 = polls (default 40, about 3 min).
+wait_stopped() {
+  local i good=0 rs n last=none
+  for i in $(seq "${3:-40}"); do
+    rs=$(rstatus "$1") || rs=error; n=$(nrep "$1") || n=error; last="$rs/$n"
+    if [[ "$last" == Stopped/0 ]]; then
+      good=$((good+1)); [ "$good" -ge 2 ] && return 0; sleep "${BINAPI_CONFIRM:-10}"
+    else
+      good=0; [ "${2:-0}" != 1 ] || app_post "$1" stop >&2 || true
+      sleep "${BINAPI_POLL:-5}"
+    fi
+  done
+  echo "binapi-az: $(app "$1") did not reach Stopped with 0 replicas in time (last reading $last)" >&2; return 1
+}
+# POST stop first (a read may be stale), then verify; the POST is repeated while the app does not read Stopped.
+post_stop_wait() { app_post "$1" stop "${2:-}" >&2 || true; wait_stopped "$1" 1 "${3:-40}"; }
+# Always POST. An app that does not exist is fine; any other error is loud (return 1). The id read is tried 3 times.
+force_stop() {
+  local id i
+  for i in 1 2 3; do
+    if id=$(show "$1" id 2>&1); then post_stop_wait "$1" "$id" 120; return; fi
+    if not_found "$1" "$id"; then return 0; fi
+    [ "$i" = 3 ] || sleep "${BINAPI_RETRY:-5}"
+  done
+  echo "binapi-az: cannot read $(app "$1"): $id" >&2; return 1
+}
+stop_all() { local e rc=0; for e in mt prod; do force_stop "$e" || rc=1; done; return $rc; }
+
+# An Azure operation outlives a Ctrl-C of the local az client and may still start an app: 0 while one is running.
+# GUARD_DEPLOY = deployment name (deploy), GUARD_APPS = envs whose provisioningState is checked (build).
+op_busy() {
+  local st="" e
+  if [ -n "${GUARD_DEPLOY:-}" ]; then
+    # a failed read counts as busy; only an explicit DeploymentNotFound means there is nothing to wait for
+    if st=$(az_ deployment group show -g "$RG" -n "$GUARD_DEPLOY" --query properties.provisioningState -o tsv 2>&1); then
+      [[ "$st" == Running || "$st" == Accepted ]] && return 0
+    else [[ "$st" == *DeploymentNotFound* ]] || return 0; fi
+  fi
+  for e in ${GUARD_APPS:-}; do
+    if st=$(show "$e" properties.provisioningState 2>&1); then [[ "$st" == InProgress ]] && return 0
+    else not_found "$e" "$st" || return 0; fi
+  done
+  return 1
+}
+await_ops() {   # capped by GUARD_CAP seconds; a second Ctrl-C (WAIT_ABORT) skips the wait
+  op_busy || return 0
+  echo "waiting for the Azure operation to finish before stopping the apps (Ctrl-C again to abort the wait; then run binapi-az.sh status <env> and stop <env>)" >&2
+  local until=$(( $(date +%s) + ${GUARD_CAP:-600} ))
+  while [ "$WAIT_ABORT" = 0 ] && [ "$(date +%s)" -lt "$until" ] && op_busy; do sleep "${BINAPI_POLL:-5}" & wait $!; done
+  if [ "$WAIT_ABORT" = 1 ] || op_busy; then
+    echo "binapi-az: did not wait for the operation to finish; run binapi-az.sh status <env> and stop <env> afterwards" >&2
+  fi
+}
+guard_exit() {
+  local rc=$?
+  trap - EXIT; trap 'WAIT_ABORT=1' INT TERM HUP; set +e
+  await_ops
+  trap '' INT TERM HUP
+  [ -z "$GUARD_DIR" ] || rm -rf "$GUARD_DIR"
+  stop_all || { [ "$rc" != 0 ] || rc=1; }
+  exit $rc
+}
+# Arm after the first mutating call: on every exit (success, failure, Ctrl-C, TERM) wait for the in-flight operation,
+# remove $1 (temp dir, optional) and stop both apps; the original exit code is kept.
+WAIT_ABORT=0
+guard_stop() {
+  GUARD_DIR=${1:-}
+  trap guard_exit EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+}
+
+# Q7: a re-deploy or image change must never meet a running app (a create or update may start it, so they end with stop).
 refuse_if_running() {
-  local e mn n
+  local e rs n
   for e in mt prod; do
     exists "$e" || continue
-    mn=$(show "$e" properties.template.scale.minReplicas)
-    n=$(az_ containerapp replica list -n "$(app "$e")" -g "$RG" --query 'length(@)' -o tsv)
-    [[ "$mn" == 0 && "$n" == 0 ]] || die "$(app "$e") is running (min=$mn replicas=$n); run: binapi-az.sh stop $e"
+    rs=$(rstatus "$e"); n=$(nrep "$e")
+    [[ "$rs" == Stopped && "$n" == 0 ]] || die "$(app "$e") is running (runningStatus=$rs replicas=$n); run: binapi-az.sh stop $e"
   done
 }
 
@@ -60,8 +142,10 @@ cmd_deploy() {
   echo "[deploy] what-if (image=${img:-<param file placeholder>}, infraOnly=$infra)"
   az_ deployment group what-if "${p[@]}"
   [ "$only" = 1 ] && return 0
-  az_ deployment group create "${p[@]}" -n "binapi-$(date -u +%Y%m%d-%H%M%S)" -o none
-  echo "[deploy] done"
+  GUARD_DEPLOY="binapi-$(date -u +%Y%m%d-%H%M%S)" GUARD_CAP=900
+  guard_stop   # a create or PUT may start an app: whatever happens next, both apps end up stopped
+  az_ deployment group create "${p[@]}" -n "$GUARD_DEPLOY" -o none
+  echo "[deploy] create done; stopping the apps"
 }
 
 cmd_build() {
@@ -75,12 +159,17 @@ cmd_build() {
   [ -z "$(find "$x" -name appsettings.local.json)" ] || die "appsettings.local.json is in the export; refusing to upload"
   az acr build -r "$ACR" --subscription "$ACR_SUB" --only-show-errors -t "binapi-client:$tag" \
     -f NPS.ID.PublicApi.BinaryApiClient/Dockerfile "$x"
-  local e
+  GUARD_APPS="mt prod" GUARD_CAP=600
+  guard_stop "$x"   # merges the temp-dir cleanup; an update makes a new revision, which may start the app
+  local e out
   for e in mt prod; do
-    exists "$e" || { echo "[build] $(app "$e") not deployed, skipped"; continue; }
-    az_ containerapp update -n "$(app "$e")" -g "$RG" --image "$ACR.azurecr.io/binapi-client:$tag" -o none
+    if ! out=$(az_ containerapp update -n "$(app "$e")" -g "$RG" --image "$ACR.azurecr.io/binapi-client:$tag" -o none 2>&1); then
+      if not_found "$e" "$out"; then echo "[build] $(app "$e") not deployed, skipped"; continue; fi
+      echo "$out" >&2; exit 1
+    fi
     echo "[build] $(app "$e") -> binapi-client:$tag"
   done
+  echo "[build] done; stopping the apps"
 }
 
 cmd_start() {
@@ -94,27 +183,33 @@ cmd_start() {
   fi
   id=$(show "$e" id)
   az_ tag update --resource-id "$id" --operation Merge --tags "stopAt=$stop" -o none   # Merge keeps the other tags
-  az_ containerapp update -n "$(app "$e")" -g "$RG" --min-replicas 1 --max-replicas 1 -o none
-  echo "[start] $(app "$e") running, stopAt=$stop"
+  local i rs=""
+  [[ "$(rstatus "$e")" == Running ]] || app_post "$e" start "$id"
+  for i in $(seq 36); do
+    rs=$(rstatus "$e") || rs=error
+    [ "$rs" != Running ] || { echo "[start] $(app "$e") Running, stopAt=$stop"; return 0; }
+    sleep "${BINAPI_POLL:-5}"
+  done
+  die "$(app "$e") is $rs, not Running after ~3 min; the stopAt tag ($stop) stays set, so the job still stops it"
 }
 
 cmd_stop() {
   local e=${1:-}; env_ok "$e"; need_app "$e"
-  az_ containerapp update -n "$(app "$e")" -g "$RG" --min-replicas 0 --max-replicas 1 -o none
+  if [[ "$(rstatus "$e")" == Stopped ]]; then wait_stopped "$e" || exit 1; else post_stop_wait "$e" || exit 1; fi
   local t; t=$(show "$e" tags.stopAt)
   [[ -z "$t" || "$t" == None ]] || az_ tag update --resource-id "$(show "$e" id)" --operation Delete --tags stopAt -o none
-  echo "[stop] $(app "$e") min 0 / max 1 (no replica; proof: replica list empty)"
+  echo "[stop] $(app "$e") Stopped, 0 replicas"
 }
 
 cmd_status() {
   local e=${1:-}; env_ok "$e"; need_app "$e"
-  local mn mx n
-  mn=$(show "$e" properties.template.scale.minReplicas); mx=$(show "$e" properties.template.scale.maxReplicas)
-  n=$(az_ containerapp replica list -n "$(app "$e")" -g "$RG" --query 'length(@)' -o tsv)
-  echo "app=$(app "$e") min=$mn max=$mx replicas=$n"
-  echo "image=$(show "$e" 'properties.template.containers[0].image')"
-  local t; t=$(show "$e" tags.stopAt); echo "stopAt=${t/None/}"
-  if [ "$n" != 0 ]; then cmd_bapi "$e" status; fi
+  local v n
+  mapfile -t v < <(show "$e" '[properties.runningStatus, properties.template.containers[0].image, tags.stopAt]' | tr -d '\r')
+  n=$(nrep "$e")
+  echo "app=$(app "$e") runningStatus=${v[0]} replicas=$n"
+  echo "image=${v[1]}"
+  echo "stopAt=${v[2]/None/}"
+  if [[ "${v[0]}" != Stopped && "$n" != 0 ]]; then cmd_bapi "$e" status; fi
 }
 
 cmd_logs() {
@@ -176,7 +271,7 @@ cmd_bapi() {
   drop() { az_ storage file delete "${s[@]}" --path "requests/$id.json" -o none 2>/dev/null || true
            az_ storage file delete "${s[@]}" --path "requests/$id.tmp" -o none 2>/dev/null || true
            echo "binapi-az: removed the unclaimed request" >&2; }
-  trap 'drop; exit 130' INT; trap 'drop; exit 143' TERM   # Ctrl-C / SIGTERM must not leave a request behind
+  trap 'drop; exit 130' INT; trap 'drop; exit 143' TERM; trap 'drop; exit 129' HUP   # Ctrl-C / SIGTERM must not leave a request behind
   az_ storage file upload "${s[@]}" --path "requests/$id.tmp" --source "$id.tmp" -o none || { drop; exit 1; }
   local cp cst
   cp=$(az_ storage file copy start --account-name "$ST" --auth-mode login --enable-file-backup-request-intent \

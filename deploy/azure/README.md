@@ -6,7 +6,8 @@ the script, and the agent guide `NPS.ID.PublicApi.BinaryApiClient/AGENTS.md` sec
 
 - Infra: `main.bicep`, `modules/`, `main.parameters.json`. First deploy in two steps: `deploy --infra-only`, set the
   Key Vault secrets, then `deploy`. `deploy` keeps each app's current image (it reads it and passes `-p image=`); it
-  refuses while an app runs.
+  refuses while an app runs and ends by stopping the apps. Stopped = `runningStatus` Stopped through the stop/start API
+  (scale is a fixed 1/1); proof: `replica list` empty.
 - `bapi <env> ...` reuses the repo's `bapi.sh` request building (`BAPI_PRINT_REQUEST=1`), so the arguments are the same.
   It writes `requests/<id>.tmp` on the share `control-<env>`, copies it server-side to `<id>.json`, deletes the `.tmp`.
   **Q3 is unproven:** whether that copy is atomic for the client's poll is first tested in S7.

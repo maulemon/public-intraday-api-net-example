@@ -11,7 +11,7 @@ resource id 'Microsoft.ManagedIdentity/userAssignedIdentities@2024-11-30' = {
   tags: tags
 }
 
-// Contributor on our RG: the auto-stop job scales the apps and removes the stopAt tag.
+// Contributor on our RG: the auto-stop job stops the apps and removes the stopAt tag.
 resource rgContributor 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(resourceGroup().id, identityName, contributorRole)
   properties: {
