@@ -13,12 +13,14 @@ public sealed class UploadServiceTests : IDisposable
     private sealed class FakeTarget : IAppendTarget
     {
         public bool Fail;
+        public bool ThrowAfterCountOnce; // a timeout after the server committed
         public int Appends;
 
         public Task AppendAsync(string blobName, ReadOnlyMemory<byte> data)
         {
             if (Fail) throw new IOException("boom");
             Appends++;
+            if (ThrowAfterCountOnce) { ThrowAfterCountOnce = false; throw new TimeoutException("timeout"); }
             return Task.CompletedTask;
         }
 
@@ -97,6 +99,36 @@ public sealed class UploadServiceTests : IDisposable
         Assert.Contains(events, e => e.Type == "upload.error");
         File.WriteAllText(Path.Combine(_dir, "pmd-0001.ndjson"), "x\n");
         Assert.False(await svc.PassAsync());
+    }
+
+    [Fact]
+    public async Task ConsoleLogFailureKeepsLagSmall()
+    {
+        var (svc, t, _) = Make();
+        File.WriteAllText(Path.Combine(_dir, "console.log"), "a\n");
+        t.Fail = true;
+        await svc.PassAsync();
+        var json = System.Text.Json.JsonSerializer.Serialize(svc.Status());
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        Assert.InRange(doc.RootElement.GetProperty("lagSeconds").GetDouble(), 0, 5);
+        Assert.Equal(1, doc.RootElement.GetProperty("errors").GetInt64());
+    }
+
+    [Fact]
+    public async Task PendingRetryRangeKeepsTheSegmentUntilItIsResent()
+    {
+        var (svc, t, events) = Make();
+        var file = Path.Combine(_dir, "pmd-0001.ndjson");
+        File.WriteAllText(file, "a\nb\n");
+        svc.QueueSegment("pmd-0001.ndjson");
+        t.ThrowAfterCountOnce = true;
+        Assert.False(await svc.PassAsync());
+        Assert.True(File.Exists(file));
+        Assert.DoesNotContain(events, e => e.Type == "upload.segment-done");
+        Assert.True(await svc.PassAsync());
+        Assert.False(File.Exists(file));
+        Assert.Equal(2, t.Appends); // the same range was sent again, then the file went
+        Assert.Contains(events, e => e.Type == "upload.segment-done");
     }
 
     private sealed class HangingTarget : IAppendTarget

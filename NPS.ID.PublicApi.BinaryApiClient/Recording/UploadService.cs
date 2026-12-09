@@ -79,7 +79,8 @@ public sealed class UploadService
             try { await _uploader.TickAsync(final); } catch (Exception ex) { failure = ex.Message; }
             var backOff = _uploader.NdjsonFailed;
             try { FinishSegments(); } catch (Exception ex) { failure ??= ex.Message; backOff = true; }
-            if (failure is null) { _lastOk = DateTime.UtcNow; return true; }
+            if (!backOff) _lastOk = DateTime.UtcNow; // every *.ndjson is current even when console.log failed: lag stays honest
+            if (failure is null) return true;
             _lastError = failure;
             if (++_errors <= MaxLoggedErrors) _record("upload.error", new { message = failure, errors = _errors });
             return !backOff; // a console.log or once-file failure is recorded but does not slow the *.ndjson files down
