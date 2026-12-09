@@ -1,0 +1,11 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "operatorObjectId": { "value": "a97b3e29-c27a-4d4e-94e0-1f3244f92c5d" },
+    "image": { "value": "mcr.microsoft.com/k8se/quickstart:latest" },
+    "prodSsoUrl": { "value": "TODO-D-PRODURL" },
+    "prodPmdHost": { "value": "TODO-D-PRODURL" },
+    "prodStompHost": { "value": "TODO-D-PRODURL" }
+  }
+}

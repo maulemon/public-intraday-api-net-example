@@ -1,0 +1,17 @@
+{
+  "analyzers": {
+    "core": {
+      "rules": {
+        "no-unused-params": { "level": "warning" },
+        "no-unused-vars": { "level": "warning" },
+        "no-hardcoded-env-urls": { "level": "warning" },
+        "outputs-should-not-contain-secrets": { "level": "warning" },
+        "secure-secrets-in-params": { "level": "warning" },
+        "use-recent-api-versions": { "level": "warning" },
+        "use-stable-vm-image": { "level": "warning" },
+        "simplify-interpolation": { "level": "warning" },
+        "prefer-interpolation": { "level": "warning" }
+      }
+    }
+  }
+}
