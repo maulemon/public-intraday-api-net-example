@@ -49,6 +49,8 @@ if [ "$1" = "run" ]; then
   wait=$(printf '%s\n' "$@" | sed -n 's/^timeout=\([0-9]*\).*/\1/p' | head -1); wait=${wait:-3600}
 fi
 deadline=$(( $(date +%s) + 30 + ${wait:-0} ))
+# BAPI_PRINT_REQUEST=1: print the request JSON and the wait budget (s), send nothing (deploy/azure/binapi-az.sh).
+[ -z "${BAPI_PRINT_REQUEST:-}" ] || { echo "$j"; echo $(( 30 + ${wait:-0} )); exit 0; }
 
 mkdir -p "$D/requests" "$D/responses"
 echo "$j" > "$D/requests/$id.tmp" && mv "$D/requests/$id.tmp" "$D/requests/$id.json"

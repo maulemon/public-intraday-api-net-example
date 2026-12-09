@@ -624,3 +624,48 @@ tools/session6.sh stop                                               # control/S
 - Probing (R-55): `probe_schedule <conn> "<ms>[,<ms>…][;repeat]"` before the trigger, then `s5lib.py probe-watch`, which sets the delay of each next attempt with `conn <c> backoff initial=max=loginonce=<ms> jitter=0`, holds at the cap, runs the final probe, and holds while `logins.last20s` ≥ 8 or `last20m` ≥ 600 (`S6_BUDGET_20S` / `S6_BUDGET_20M`, mark `probe.budget-wait`). The saved back-off is put back after each step.
 - Outputs in the last session directory: `session6-summary.md` (steps with the probe results per connection, the ghost table with min / median / max per scenario, guard events, evidence commands), `ghost-table.csv`, `session6.log`, `session6.state.json`; copies in `D:\TestFolder\binary-api-session6\` (`S6_COPY_DIR`).
 - `--fake`: FakePmdServer with `--ghost-seconds 60 --abort-existing trd` (PMD ignores `abortExisting`, to show that path) and FakeStompServer; G1f is simulated by `net cut` of both flows plus drops (loopback cannot be outaged); time scale applies to waits and caps (caps at least 90 s, above the fake's 60 s ghost), not to the 4 h limit.
+
+---
+
+## 15. Running in Azure
+
+The same client runs headless in Azure Container Apps (`ca-binapi-mt`, `ca-binapi-prod`, scaled to 0 unless started),
+with BPMD + STOMP market data only: `Trading:Enabled=false`. **Never trade there.** Everything goes through
+`deploy/azure/binapi-az.sh` (Git Bash; code and Bicep in `deploy/azure/`, see its README).
+
+| Command | Effect |
+|---|---|
+| `binapi-az.sh status <mt\|prod>` | replicas, image, `stopAt`; then the client's `status` when it runs |
+| `binapi-az.sh bapi <env> <bapi.sh args…>` | same arguments, output (stdout body, `STATUS:<code>` on stderr) and exit codes (0/1/2) as `bapi.sh`, over the share `control-<env>`. `run <file>` sends the content. `evidence` is refused: pull, then `extract_evidence.py`. Trading lines in `exec` or a script are refused |
+| `binapi-az.sh logs <env> [--follow]` | console output of the replica |
+| `binapi-az.sh pull <env> [session\|latest] [pattern]` | downloads the recording from Blob (default `latest`, all files) |
+| `binapi-az.sh start <env> [days=N\|minutes=N]` | **needs Mau's go.** `stopAt` tag (UTC, default 7 days), then 1 replica. A job scales the app to 0 after `stopAt` (checked hourly at :07). `prod` refuses while its hosts are `TODO-D-PRODURL` |
+| `binapi-az.sh stop <env>` | 0 replicas, removes `stopAt`; always allowed |
+| `binapi-az.sh deploy [--infra-only] [--what-if-only]`, `build` | **need Mau's go.** Both refuse while an app runs; `build` also with uncommitted changes (image tag = commit) |
+
+**Approval (A24):** `deploy`, `build` and `start` change Azure and cost money: only with Mau's explicit go. `stop`,
+`status`, `logs`, `pull` and non-trading `bapi` are always allowed.
+
+**Two users per environment** (BPMD and STOMP). In `mt` they are the same two users as the local client's: **no local
+client with those users while `ca-binapi-mt` runs** (one session per user per endpoint, shared login budget).
+
+**Configuration layers (A34):** the image holds `appsettings.unattended.example.json` (§12: back-off, silence,
+`AutoResubscribe`, `Pmd:StartupCommands` `csub` + `lvsub 8 9 10 11`, `Stomp:StartupCommands`); the Bicep sets only the
+Azure deltas as `BinaryApi__…` env vars (folders, rotation, upload, credentials from Key Vault, prod hosts). Nobody
+types subscriptions: the startup commands run on the first `connected` (§5). Check `startup.commands` `done`.
+
+**Limits and behaviour**
+- `events` with `source=disk` reads the container's local disk, which holds only the segments not yet uploaded
+  (`DeleteLocalAfterUpload`): older ranges are missing. For history, `pull`.
+- A STOMP login that keeps failing gives up after 10 attempts (`connection.given-up`), by design; restart with
+  `binapi-az.sh bapi <env> exec conn stomp resume`.
+- Upload state: `status` `upload` (`lagSeconds`, `errors`). A new process is a new session; the last ≤ 10 s of a killed one are lost.
+
+**Cache layout:** `pull` writes to `${BINAPI_CACHE:-D:/TestFolder/binary-api-azure}/env=<env>/host=azure/session=<s>/`
+(`pmd-*.ndjson.gz`, `stomp-*.ndjson.gz`, `console.log`, `session.json`, `schema/`). The bundled tools read it:
+`python3 extract_evidence.py <that folder> <out> <ID> --mark`, `session_report.py <that folder> --npq`, and the DuckDB
+query `deploy/azure/queries/npq8_revision_gaps.sql` (revision gaps per area).
+
+**Laptop opt-in upload (A21):** the local client can upload to the same storage with `Recording:Upload` (`Enabled`,
+`AccountUrl`, `Prefix` = `env=test/host=maulaptop`; `CompressClosedSegments` must be off; `az login` supplies the
+credential). Off unless configured.
