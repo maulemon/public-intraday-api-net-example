@@ -6,7 +6,7 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Recording;
 /// Copies a session directory to an <see cref="IAppendTarget"/>. Per <c>*.ndjson</c> file and <c>console.log</c> it keeps
 /// an in-memory offset; each tick appends the new complete lines as one gzip member (several when the compressed size
 /// would pass 3 MiB). The offset moves only after the append succeeded. <c>session.json</c> and <c>schema/*</c> go up
-/// once, plain. No resume state: a new process is a new session. Not thread-safe: call from one loop.
+/// once, plain. No resume state: a new process is a new session. Not thread-safe: serialise callers (see UploadService).
 /// </summary>
 public sealed class BlobUploader(string sessionDirectory, IAppendTarget target, string prefix, int sliceBytes = 8 * 1024 * 1024)
 {
@@ -19,6 +19,19 @@ public sealed class BlobUploader(string sessionDirectory, IAppendTarget target, 
 
     /// <summary>Compressed bytes appended so far.</summary>
     public long BytesSent { get; private set; }
+
+    /// <summary>Files with an offset entry.</summary>
+    public int TrackedFiles => _offsets.Count;
+
+    /// <summary>True when the offset equals the file length (or the file is gone): nothing is left to send.</summary>
+    public bool IsFullySent(string fileName)
+    {
+        var path = Path.Combine(sessionDirectory, fileName);
+        return !File.Exists(path) || _offsets.GetValueOrDefault(fileName) == new FileInfo(path).Length;
+    }
+
+    /// <summary>Drops a file's offset (call only after the local file is deleted, else it would be sent again).</summary>
+    public void Forget(string fileName) => _offsets.Remove(fileName);
 
     /// <summary>Runs one pass over every tracked file. Continues past a failing file, then rethrows the first failure.</summary>
     public async Task TickAsync()

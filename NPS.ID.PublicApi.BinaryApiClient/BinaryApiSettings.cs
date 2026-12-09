@@ -31,6 +31,18 @@ public class BinaryApiSettings
             errors.Add($"BinaryApi:Environment must be MemberTest or Production, not '{Environment}'");
         if (production && Trading.Enabled)
             errors.Add("Trading must be disabled in Production (set BinaryApi:Trading:Enabled=false)");
+        var up = Recording.Upload;
+        if (up.Enabled)
+        {
+            if (Recording.CompressClosedSegments)
+                errors.Add("BinaryApi:Recording:Upload:Enabled cannot be combined with Recording:CompressClosedSegments (the uploader reads the plain .ndjson files)");
+            if (string.IsNullOrWhiteSpace(up.AccountUrl))
+                errors.Add("BinaryApi:Recording:Upload:AccountUrl must be set when Upload:Enabled is true");
+            if (string.IsNullOrWhiteSpace(up.Prefix))
+                errors.Add("BinaryApi:Recording:Upload:Prefix must be set when Upload:Enabled is true");
+            if (up.IntervalSeconds < 2)
+                errors.Add("BinaryApi:Recording:Upload:IntervalSeconds must be at least 2");
+        }
         errors.AddRange(Connection.StartupLines.Validate("BinaryApi:Pmd:StartupCommands", Pmd.StartupCommands, stomp: false));
         errors.AddRange(Connection.StartupLines.Validate("BinaryApi:Stomp:StartupCommands", Stomp.StartupCommands, stomp: true));
         return errors;
@@ -167,6 +179,29 @@ public class RecordingSettings
 
     /// <summary>Every N lines per file, the seq → file offset is indexed for disk reads.</summary>
     public int IndexInterval { get; set; } = 1000;
+
+    /// <summary>Copies the session directory to an Azure append blob (off by default).</summary>
+    public UploadSettings Upload { get; set; } = new();
+}
+
+public class UploadSettings
+{
+    /// <summary>Off by default: nothing runs and no Azure SDK call is made.</summary>
+    public bool Enabled { get; set; }
+
+    /// <summary>Seconds between appends (min 2). Failures back off 2x up to 5 min.</summary>
+    public int IntervalSeconds { get; set; } = 10;
+
+    /// <summary>Storage account blob endpoint, e.g. <c>https://&lt;account&gt;.blob.core.windows.net</c>. Credentials: <c>DefaultAzureCredential</c>.</summary>
+    public string AccountUrl { get; set; } = "";
+
+    public string Container { get; set; } = "recordings";
+
+    /// <summary>Blob path before <c>session=&lt;name&gt;/</c>, e.g. <c>recordings/env=mt/host=azure</c>. Required when enabled.</summary>
+    public string Prefix { get; set; } = "";
+
+    /// <summary>Deletes a rotated segment locally once every byte of it is uploaded (needs <c>RotateMinutes</c> &gt; 0).</summary>
+    public bool DeleteLocalAfterUpload { get; set; }
 }
 
 public class GuardSettings

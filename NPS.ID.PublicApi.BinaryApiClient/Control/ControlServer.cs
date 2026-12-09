@@ -32,7 +32,8 @@ public sealed class ControlServer(
     Connections connections,
     Action requestShutdown,
     string environment = "MemberTest",
-    bool stompSeparateUser = false)
+    bool stompSeparateUser = false,
+    UploadService? upload = null)
 {
     private readonly PmdClient pmd = connections.Pmd;
     private readonly TradingClient? trading = connections.Trading;
@@ -244,6 +245,7 @@ public sealed class ControlServer(
         oldestSeqInMemory = recorder.OldestSeqInMemory,
         logins = connections.Logins?.Snapshot(),
         recording = new { redact = recorder.Redactor.Enabled, includeRaw = recorder.IncludeRaw, files = recorder.DiskConnections },
+        upload = upload?.Status() ?? new { enabled = false },
         pmd = new
         {
             connected = pmd.IsConnected, wsSession = pmd.WsSession, local = pmd.LocalEndPoint, remote = pmd.RemoteEndPoint,

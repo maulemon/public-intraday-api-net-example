@@ -35,6 +35,16 @@ await using var recorder = new FrameRecorder(settings.Recording, redactor);
 ConsoleIO.Tee = recorder.RecordConsole;
 SessionManifest.Write(recorder, settings);
 
+UploadService? upload = null;
+if (settings.Recording.Upload.Enabled && recorder.SessionDirectory is { } sessionDir)
+{
+    var u = settings.Recording.Upload;
+    upload = new UploadService(u, sessionDir, new AzureAppendTarget(u.AccountUrl, u.Container),
+        (type, data) => recorder.RecordControl(FrameRecorder.AllConnections, type, null, data));
+    recorder.SegmentClosed += upload.QueueSegment;
+    upload.Start(cts.Token);
+}
+
 Console.WriteLine("Binary API Test Client");
 Console.WriteLine($"PMD host:     {settings.Pmd.Host}");
 Console.WriteLine($"Environment:  {settings.Environment}");
@@ -55,12 +65,14 @@ orderGuard = trading is null ? null : new OrderGuard(settings.Trading.Guard, set
 var connections = new Connections(pmd, trading, pmd2, stomp, cts.Token, logins, orderGuard);
 foreach (var c in new WebSocketConnection?[] { pmd, trading, pmd2, stomp }.OfType<WebSocketConnection>()) c.Blackhole = settings.Blackhole; // R-44
 
-// R-42: with the order guard on, SIGTERM deactivates our orders before the client stops (otherwise the default applies).
-using var sigterm = orderGuard is { Enabled: true } sigtermGuard
+// R-42: with the order guard on, SIGTERM deactivates our orders before the client stops. With the upload on it must
+// also stop through the normal path so the final upload runs (otherwise the default applies).
+using var sigterm = orderGuard is { Enabled: true } || upload is not null
     ? System.Runtime.InteropServices.PosixSignalRegistration.Create(System.Runtime.InteropServices.PosixSignal.SIGTERM, ctx =>
     {
         ctx.Cancel = true;
-        _ = CleanupThenStop(sigtermGuard, "sigterm");
+        if (orderGuard is { Enabled: true } sigtermGuard) _ = CleanupThenStop(sigtermGuard, "sigterm");
+        else cts.Cancel();
     })
     : null;
 if (orderGuard is { Enabled: true })
@@ -85,7 +97,7 @@ if (settings.Stomp.Enabled) stomp.Start(cts.Token);
 
 if (settings.Control.Enabled)
 {
-    var control = new ControlServer(settings.Control, processor, recorder, connections, requestShutdown: cts.Cancel, environment: settings.Environment, stompSeparateUser: settings.StompSeparateUser);
+    var control = new ControlServer(settings.Control, processor, recorder, connections, requestShutdown: cts.Cancel, environment: settings.Environment, stompSeparateUser: settings.StompSeparateUser, upload: upload);
     tasks.Add(control.RunAsync(cts.Token));
 }
 
@@ -107,6 +119,11 @@ catch (OperationCanceledException)
 }
 
 ConsoleIO.Tee = null;
+if (upload is not null)
+{
+    await recorder.DisposeAsync(); // flush the writer so the final pass sees every line (the later await using is a no-op)
+    await upload.StopAsync();      // capped at 20 s: SIGTERM-to-exit stays well under the 30 s grace period
+}
 Console.WriteLine("Bye.");
 
 // P4: each startup line goes through the same path as 'exec'. RecordControl scrubs the whole payload (lines and errors).

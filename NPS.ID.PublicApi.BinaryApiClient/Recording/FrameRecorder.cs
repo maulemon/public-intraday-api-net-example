@@ -88,6 +88,9 @@ public sealed class FrameRecorder : IAsyncDisposable
     /// <summary>Whether the base64 <c>raw</c> field is written. Switched off by the disk guard when space runs out.</summary>
     public bool IncludeRaw { get; set; }
 
+    /// <summary>Raised on the writer thread after a rotated segment is closed (file name only). Keep handlers short.</summary>
+    public event Action<string>? SegmentClosed;
+
     public FrameRecorder(RecordingSettings settings, Redactor redactor)
     {
         _settings = settings;
@@ -536,6 +539,7 @@ public sealed class FrameRecorder : IAsyncDisposable
                         await file.Writer.DisposeAsync();
                         files.Remove(item.Key);
                         var closed = file.Segment;
+                        SegmentClosed?.Invoke(Path.GetFileName(closed.Path));
                         if (_settings.CompressClosedSegments) _ = Task.Run(() => Compress(closed));
                         file = null;
                     }
