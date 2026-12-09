@@ -35,6 +35,8 @@
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Cli\TradingCommands.cs" Link="Linked\TradingCommands.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Recording\SegmentOpener.cs" Link="Linked\SegmentOpener.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Recording\Redactor.cs" Link="Linked\Redactor.cs" />
+    <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Recording\BlobUploader.cs" Link="Linked\BlobUploader.cs" />
+    <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Recording\IAppendTarget.cs" Link="Linked\IAppendTarget.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\BinaryApiSettings.cs" Link="Linked\BinaryApiSettings.cs" />
     <Protobuf Include="..\NPS.ID.PublicApi.BinaryApiClient\Proto\pmd.api.v2.proto" Link="Proto\pmd.api.v2.proto" GrpcServices="None" />
     <Protobuf Include="..\NPS.ID.PublicApi.BinaryApiClient\Proto\trading.api.v2.proto" Link="Proto\trading.api.v2.proto" GrpcServices="None" />
