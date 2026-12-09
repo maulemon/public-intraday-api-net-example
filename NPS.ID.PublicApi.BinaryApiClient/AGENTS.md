@@ -663,6 +663,8 @@ types subscriptions: the startup commands run on the first `connected` (§5). Ch
   `binapi-az.sh bapi <env> exec conn stomp resume`.
 - Upload state: `status` `upload` (`lagSeconds`, `errors`). A new process is a new session; the last ≤ 10 s of a killed one are lost.
 
+**`pull` pattern:** a glob on the path inside the session folder (default `*` = everything; e.g. `pmd-*.gz`, `schema/*`); `*.gz` files come in one fast batch, other files one by one; an existing file is overwritten; a failed listing or no match is an error.
+
 **Cache layout:** `pull` writes to `${BINAPI_CACHE:-D:/TestFolder/binary-api-azure}/env=<env>/host=azure/session=<s>/`
 (`pmd-*.ndjson.gz`, `stomp-*.ndjson.gz`, `console.log`, `session.json`, `schema/`). The bundled tools read it:
 `python3 extract_evidence.py <that folder> <out> <ID> --mark`, `session_report.py <that folder> --npq`, and the DuckDB

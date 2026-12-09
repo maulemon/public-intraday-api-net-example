@@ -317,8 +317,28 @@ cmd_pull() {
     [ -n "$s" ] || die "no sessions under env=$e/host=azure"
   fi
   mkdir -p "$CACHE"
-  echo "[pull] session=$s pattern=$pat -> $CACHE/env=$e/host=azure/session=$s/"
-  az_ storage blob download-batch "${b[@]}" -s recordings -d "$CACHE" --pattern "env=$e/host=azure/session=$s/$pat" --no-progress -o none
+  local pre="env=$e/host=azure/session=$s/" names name rel bp="" n=0 sel=()
+  echo "[pull] session=$s pattern=$pat -> $CACHE/$pre"
+  # --include m: the HNS account also lists directory blobs (hdi_isfolder, size 0); they cannot be downloaded as files
+  names=$(az_ storage blob list "${b[@]}" -c recordings --prefix "$pre" --include m --query "[?metadata.hdi_isfolder!='true'].name" -o tsv) \
+    || die "listing $pre failed (login, network or role?)"
+  while IFS= read -r name; do
+    name=${name%$'\r'}; [ -n "$name" ] || continue
+    rel=${name#"$pre"}; [[ "$rel" == $pat ]] && sel+=("$name")
+  done <<<"$names"
+  [ "${#sel[@]}" -gt 0 ] || die "no files match '$pat' under $pre"
+  # *.gz files in one download-batch call (fast); everything else blob by blob (about 7 s each)
+  if [[ "$pat" == '*' ]]; then bp='*.gz'; elif [[ "$pat" == *.gz ]]; then bp=$pat; fi
+  if [ -n "$bp" ]; then
+    az_ storage blob download-batch "${b[@]}" -s recordings -d "$CACHE" --pattern "$pre$bp" --overwrite --no-progress -o none
+  fi
+  for name in "${sel[@]}"; do
+    [[ -n "$bp" && "$name" == *.gz ]] && { n=$((n+1)); continue; }
+    mkdir -p "$(dirname "$CACHE/$name")"
+    az_ storage blob download "${b[@]}" -c recordings -n "$name" -f "$CACHE/$name" --no-progress -o none
+    n=$((n+1))
+  done
+  echo "[pull] $n files"
 }
 
 c=${1:-}; [ $# -ge 1 ] || { sed -n '2,10p' "$0" >&2; exit 1; }; shift
