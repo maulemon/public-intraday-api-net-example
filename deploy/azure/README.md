@@ -18,6 +18,9 @@ the script, and the agent guide `NPS.ID.PublicApi.BinaryApiClient/AGENTS.md` sec
 
 `pull <env> [session|latest] [pattern]`: the pattern is a glob on the path inside the session folder (default `*`; e.g. `pmd-*.gz`, `schema/*`). `*.gz` files are fetched in one batch, the rest blob by blob (directory blobs skipped); files are overwritten; a failed list or no match fails.
 
+`binapi-az.sh id <env>` prints the app's resource id (read-only). `bash deploy/azure/tests/guard.stub-test.sh` tests the stop guards
+of `deploy` against a fake `az` (about 1 min in Git Bash; it needs no Azure access and also runs `BINAPI_SCRIPT=<copy>`).
+
 ## PowerShell wrappers (Windows)
 
 Thin wrappers that call `binapi-az.sh` through Git Bash (all guards stay in the script; they pass its exit code on):

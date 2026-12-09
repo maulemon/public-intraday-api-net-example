@@ -637,6 +637,7 @@ with BPMD + STOMP market data only: `Trading:Enabled=false`. **Never trade there
 |---|---|
 | `binapi-az.sh status <mt\|prod>` | `runningStatus`, replicas, image, `stopAt`; then the client's `status` when it runs |
 | `binapi-az.sh bapi <env> <bapi.sh args…>` | same arguments, output (stdout body, `STATUS:<code>` on stderr) and exit codes (0/1/2) as `bapi.sh`, over the share `control-<env>`. `run <file>` sends the content. `evidence` is refused: pull, then `extract_evidence.py`. Trading lines in `exec` or a script are refused |
+| `binapi-az.sh id <env>` | the app's resource id only (read-only; the PowerShell status script uses it) |
 | `binapi-az.sh logs <env> [--follow]` | console output of the replica |
 | `binapi-az.sh pull <env> [session\|latest] [pattern]` | downloads the recording from Blob (default `latest`, all files) |
 | `binapi-az.sh start <env> [days=N\|minutes=N]` | **needs Mau's go.** `stopAt` tag (UTC, default 7 days), then the start API. A job stops the app after `stopAt` (checked hourly at :07). `prod` refuses while its hosts are `TODO-D-PRODURL` |

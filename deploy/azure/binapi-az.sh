@@ -5,6 +5,7 @@
 #   binapi-az.sh start <mt|prod> [days=N|minutes=N]       stopAt tag, then the start API (default days=7)
 #   binapi-az.sh stop <mt|prod>                           stop API, wait until Stopped, remove stopAt
 #   binapi-az.sh status <mt|prod>                         runningStatus, replicas, image, stopAt, then the client's own status
+#   binapi-az.sh id <mt|prod>                             the app's resource id only (read-only)
 #   binapi-az.sh logs <mt|prod> [--follow]
 #   binapi-az.sh bapi <mt|prod> <bapi.sh arguments...>    same arguments, output and exit codes as bapi.sh
 #   binapi-az.sh pull <mt|prod> [session|latest] [file-pattern]
@@ -33,6 +34,15 @@ not_found() { grep -qE "ResourceNotFound|ResourceGroupNotFound" <<<"$2" && grep 
 need_app() { exists "$1" || die "$(app "$1") is not deployed yet (run: binapi-az.sh deploy)"; }
 # $1 env, $2 JMESPath on the app; prints tsv
 show() { az_ containerapp show -n "$(app "$1")" -g "$RG" --query "$2" -o tsv; }
+# Like show, but a missing app or a failed read dies with a clear message (one az call, no separate existence check).
+read_app() {
+  local out
+  out=$(show "$1" "$2" 2>&1) || {
+    if not_found "$1" "$out"; then die "$(app "$1") is not deployed yet (run: binapi-az.sh deploy)"; fi
+    die "cannot read $(app "$1"): $out"
+  }
+  tr -d '' <<<"$out"
+}
 
 # Stopped = runningStatus Stopped (stop API; scale is a constant 1/1, Q-S7-3); proof = empty replica list.
 rstatus() { show "$1" properties.runningStatus; }
@@ -194,24 +204,30 @@ cmd_start() {
 }
 
 cmd_stop() {
-  local e=${1:-}; env_ok "$e"; need_app "$e"
-  if [[ "$(rstatus "$e")" == Stopped ]]; then wait_stopped "$e" || exit 1; else post_stop_wait "$e" || exit 1; fi
+  local e=${1:-} id; env_ok "$e"
+  if ! id=$(show "$e" id 2>&1); then
+    if not_found "$e" "$id"; then echo "[stop] $(app "$e") is not deployed: nothing to stop"; return 0; fi
+    die "cannot read $(app "$e"): $id"
+  fi
+  if [[ "$(rstatus "$e")" == Stopped ]]; then wait_stopped "$e" || exit 1; else post_stop_wait "$e" "$id" || exit 1; fi
   local t; t=$(show "$e" tags.stopAt)
-  [[ -z "$t" || "$t" == None ]] || MSYS_NO_PATHCONV=1 az_ tag update --resource-id "$(show "$e" id)" --operation Delete --tags stopAt -o none \
-    || die "$(app "$e") is Stopped but removing the stopAt tag failed; remove it by hand"
+  [[ -z "$t" || "$t" == None ]] || MSYS_NO_PATHCONV=1 az_ tag update --resource-id "$id" --operation Delete --tags stopAt -o none     || die "$(app "$e") is Stopped but removing the stopAt tag failed; remove it by hand"
   echo "[stop] $(app "$e") Stopped, 0 replicas"
 }
 
 cmd_status() {
-  local e=${1:-}; env_ok "$e"; need_app "$e"
-  local v n
-  mapfile -t v < <(show "$e" '[properties.runningStatus, properties.template.containers[0].image, tags.stopAt]' | tr -d '\r')
+  local e=${1:-}; env_ok "$e"
+  local out v n
+  out=$(read_app "$e" '[properties.runningStatus, properties.template.containers[0].image, tags.stopAt]')   # dies on a missing app
+  mapfile -t v <<<"$out"
   n=$(nrep "$e")
   echo "app=$(app "$e") runningStatus=${v[0]} replicas=$n"
   echo "image=${v[1]}"
   echo "stopAt=${v[2]/None/}"
   if [[ "${v[0]}" != Stopped && "$n" != 0 ]]; then cmd_bapi "$e" status; fi
 }
+
+cmd_id() { local e=${1:-}; env_ok "$e"; read_app "$e" id; }
 
 cmd_logs() {
   local e=${1:-} f=(); env_ok "$e"; need_app "$e"
@@ -344,6 +360,6 @@ cmd_pull() {
 
 c=${1:-}; [ $# -ge 1 ] || { sed -n '2,10p' "$0" >&2; exit 1; }; shift
 case "$c" in
-  deploy|build|start|stop|status|logs|bapi|pull) "cmd_$c" "$@";;
+  deploy|build|start|stop|status|id|logs|bapi|pull) "cmd_$c" "$@";;
   *) sed -n '2,10p' "$0" >&2; exit 1;;
 esac

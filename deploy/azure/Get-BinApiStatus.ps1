@@ -15,12 +15,13 @@ foreach ($e in $(if ($Env -eq 'all') { 'mt', 'prod' } else { $Env })) {
     $rc = Invoke-BinApiAz status $e
     if ($rc -gt $worst) { $worst = $rc }
     $app = "ca-binapi-$e"   # the metrics block is printed even when status failed (e.g. the client does not answer)
-    $info = az containerapp show -n $app -g $script:Rg --subscription $script:Sub --only-show-errors `
-        --query '{id:id, cpu:properties.template.containers[0].resources.cpu, mem:properties.template.containers[0].resources.memory}' -o json | ConvertFrom-Json
-    if (-not $info) { continue }
-    $m = az monitor metrics list --resource $info.id --subscription $script:Sub --only-show-errors --metric UsageNanoCores WorkingSetBytes `
+    $id = Get-BinApiId $e
+    if (-not $id) { Write-Warning "$app`: no resource id (not deployed, or the lookup failed); metrics skipped"; continue }
+    $info = az containerapp show --ids $id --only-show-errors `
+        --query '{cpu:properties.template.containers[0].resources.cpu, mem:properties.template.containers[0].resources.memory}' -o json | ConvertFrom-Json
+    $m = az monitor metrics list --resource $id --only-show-errors --metric UsageNanoCores WorkingSetBytes `
         --interval PT5M --offset 30m --aggregation Average Maximum -o json | ConvertFrom-Json
-    $r = az monitor metrics list --resource $info.id --subscription $script:Sub --only-show-errors --metric RestartCount `
+    $r = az monitor metrics list --resource $id --only-show-errors --metric RestartCount `
         --interval PT5M --offset 30m --aggregation Total -o json | ConvertFrom-Json
     $cpuMax = Get-Series $m 'UsageNanoCores' 'maximum'; $cpuAvg = Get-Series $m 'UsageNanoCores' 'average'
     $memMax = Get-Series $m 'WorkingSetBytes' 'maximum'; $memAvg = Get-Series $m 'WorkingSetBytes' 'average'
