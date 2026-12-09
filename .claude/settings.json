@@ -10,12 +10,25 @@
       "Bash(git log:*)",
       "Bash(git show:*)",
       "Bash(git add:*)",
-      "Bash(git commit:*)"
+      "Bash(git commit:*)",
+      "Bash(podman build:*)",
+      "Bash(podman run:*)",
+      "Bash(podman images:*)",
+      "Bash(az bicep build:*)",
+      "Bash(az deployment group what-if:*)",
+      "Bash(pip install duckdb:*)"
     ],
     "deny": [
       "Read(**/appsettings.local.json)",
       "Edit(**/appsettings.local.json)",
-      "Bash(cat:*appsettings.local.json*)"
+      "Bash(cat:*appsettings.local.json*)",
+      "Bash(az keyvault secret show:*)",
+      "Bash(az keyvault secret download:*)",
+      "Bash(az containerapp secret show:*)",
+      "Bash(az storage account keys list:*)",
+      "Bash(az acr credential show:*)",
+      "Bash(podman push:*)",
+      "Bash(podman login:*)"
     ]
   }
 }
