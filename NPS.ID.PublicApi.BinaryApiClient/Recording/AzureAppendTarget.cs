@@ -15,30 +15,37 @@ public sealed class AzureAppendTarget(string accountUrl, string container) : IAp
 {
     private readonly BlobContainerClient _container =
         new(new Uri($"{accountUrl.TrimEnd('/')}/{container}"), new DefaultAzureCredential());
+    private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(30);
     private readonly Dictionary<string, long> _lengths = new(); // used from the single uploader loop only
 
+    // One token per public call, passed to every SDK call (the credential's token fetch included).
     public async Task AppendAsync(string blobName, ReadOnlyMemory<byte> data)
     {
+        using var cts = new CancellationTokenSource(CallTimeout);
+        var ct = cts.Token;
         var blob = _container.GetAppendBlobClient(blobName);
         if (!_lengths.TryGetValue(blobName, out var expected))
         {
-            await blob.CreateIfNotExistsAsync();
-            _lengths[blobName] = expected = (await blob.GetPropertiesAsync()).Value.ContentLength;
+            await blob.CreateIfNotExistsAsync(cancellationToken: ct);
+            _lengths[blobName] = expected = (await blob.GetPropertiesAsync(cancellationToken: ct)).Value.ContentLength;
         }
         try
         {
             await blob.AppendBlockAsync(new MemoryStream(data.ToArray()),
-                new AppendBlobAppendBlockOptions { Conditions = new AppendBlobRequestConditions { IfAppendPositionEqual = expected } });
+                new AppendBlobAppendBlockOptions { Conditions = new AppendBlobRequestConditions { IfAppendPositionEqual = expected } }, ct);
             _lengths[blobName] = expected + data.Length;
         }
         catch (RequestFailedException ex) when (ex.Status == 412 && ex.ErrorCode == "AppendPositionConditionNotMet")
         {
-            var actual = (await blob.GetPropertiesAsync()).Value.ContentLength;
+            var actual = (await blob.GetPropertiesAsync(cancellationToken: ct)).Value.ContentLength;
             _lengths[blobName] = actual;
             if (!AppendPosition.AlreadyAppended(expected, data.Length, actual)) throw;
         }
     }
 
-    public async Task UploadOnceAsync(string blobName, Stream data) =>
-        await _container.GetBlobClient(blobName).UploadAsync(data, overwrite: true);
+    public async Task UploadOnceAsync(string blobName, Stream data)
+    {
+        using var cts = new CancellationTokenSource(CallTimeout);
+        await _container.GetBlobClient(blobName).UploadAsync(data, overwrite: true, cts.Token);
+    }
 }

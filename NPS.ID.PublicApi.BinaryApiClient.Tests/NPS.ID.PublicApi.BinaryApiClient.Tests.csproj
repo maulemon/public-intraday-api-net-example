@@ -38,6 +38,7 @@
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Recording\BlobUploader.cs" Link="Linked\BlobUploader.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Recording\IAppendTarget.cs" Link="Linked\IAppendTarget.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Recording\AppendPosition.cs" Link="Linked\AppendPosition.cs" />
+    <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Recording\BoundedTarget.cs" Link="Linked\BoundedTarget.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Recording\UploadService.cs" Link="Linked\UploadService.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\BinaryApiSettings.cs" Link="Linked\BinaryApiSettings.cs" />
     <Protobuf Include="..\NPS.ID.PublicApi.BinaryApiClient\Proto\pmd.api.v2.proto" Link="Proto\pmd.api.v2.proto" GrpcServices="None" />

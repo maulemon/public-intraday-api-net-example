@@ -39,7 +39,7 @@ UploadService? upload = null;
 if (settings.Recording.Upload.Enabled && recorder.SessionDirectory is { } sessionDir)
 {
     var u = settings.Recording.Upload;
-    upload = new UploadService(u, sessionDir, new AzureAppendTarget(u.AccountUrl, u.Container),
+    upload = new UploadService(u, sessionDir, new BoundedTarget(new AzureAppendTarget(u.AccountUrl, u.Container), TimeSpan.FromSeconds(40)),
         (type, data) => recorder.RecordControl(FrameRecorder.AllConnections, type, null, data));
     recorder.SegmentClosed += upload.QueueSegment;
     upload.Start(cts.Token);
@@ -122,7 +122,7 @@ ConsoleIO.Tee = null;
 if (upload is not null)
 {
     await recorder.DisposeAsync(); // flush the writer so the final pass sees every line (the later await using is a no-op)
-    await upload.StopAsync();      // capped at 20 s: SIGTERM-to-exit stays well under the 30 s grace period
+    await upload.StopAsync();      // capped at 10 s: with the guard's 10 s cleanup SIGTERM-to-exit stays under the 30 s grace period
 }
 Console.WriteLine("Bye.");
 

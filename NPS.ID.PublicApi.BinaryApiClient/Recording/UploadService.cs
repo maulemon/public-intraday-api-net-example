@@ -51,15 +51,19 @@ public sealed class UploadService
         while (true)
         {
             try { await Task.Delay(delay, ct); } catch (OperationCanceledException) { return; }
-            delay = await PassAsync() ? interval : TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, MaxBackoff.Ticks));
+            delay = NextDelay(delay, interval, await PassAsync());
         }
     }
 
-    /// <summary>Final pass for shutdown, bounded by <paramref name="cap"/> (default 20 s). Never throws.</summary>
+    /// <summary>The wait before the next pass: the interval after a success, else double the current wait up to 5 min.</summary>
+    public static TimeSpan NextDelay(TimeSpan current, TimeSpan interval, bool ok) =>
+        ok ? interval : TimeSpan.FromTicks(Math.Min(current.Ticks * 2, MaxBackoff.Ticks));
+
+    /// <summary>Final pass for shutdown, bounded by <paramref name="cap"/> (default 10 s). Never throws.</summary>
     public async Task StopAsync(TimeSpan? cap = null)
     {
         _cts?.Cancel();
-        try { await PassAsync().WaitAsync(cap ?? TimeSpan.FromSeconds(20)); } catch (TimeoutException) { }
+        try { await PassAsync().WaitAsync(cap ?? TimeSpan.FromSeconds(10)); } catch (TimeoutException) { }
     }
 
     /// <summary>One serialised pass: upload everything new, then finish the rotated segments. True when nothing failed.</summary>

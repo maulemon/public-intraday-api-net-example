@@ -87,6 +87,28 @@ public sealed class UploadServiceTests : IDisposable
         Assert.Equal(1, t.Appends);
     }
 
+    private sealed class HangingTarget : IAppendTarget
+    {
+        public Task AppendAsync(string blobName, ReadOnlyMemory<byte> data) => new TaskCompletionSource().Task;
+        public Task UploadOnceAsync(string blobName, Stream data) => new TaskCompletionSource().Task;
+    }
+
+    [Fact]
+    public async Task HungTargetEndsThePassAsAnErrorAndBackOffGrows()
+    {
+        var events = new List<string>();
+        var svc = new UploadService(new UploadSettings { Enabled = true, Prefix = "p" }, _dir,
+            new BoundedTarget(new HangingTarget(), TimeSpan.FromMilliseconds(100)), (type, _) => events.Add(type));
+        File.WriteAllText(Path.Combine(_dir, "pmd-0001.ndjson"), "a\n");
+        Assert.False(await svc.PassAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Contains("upload.error", events);
+        var interval = TimeSpan.FromSeconds(10);
+        var d = UploadService.NextDelay(interval, interval, false);
+        Assert.Equal(TimeSpan.FromSeconds(20), d);
+        Assert.Equal(TimeSpan.FromMinutes(5), UploadService.NextDelay(TimeSpan.FromMinutes(4), interval, false));
+        Assert.Equal(interval, UploadService.NextDelay(d, interval, true));
+    }
+
     [Fact]
     public void AppendPositionRule()
     {
