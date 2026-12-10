@@ -378,11 +378,20 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
         string? requestId = null;
         // Registered before the frame goes out (the ack may follow at once). Undone only when the send returns
         // false (not connected, nothing written); an exception may come after the write, so the entry stays pending.
-        var sent = await Trd.SendOrderEntryAsync(entry, lastClientOrderId, ct, id =>
+        bool sent;
+        try
         {
-            requestId = id;
-            Guard?.EntrySending(entry, id, cross);
-        }, batch);
+            sent = await Trd.SendOrderEntryAsync(entry, lastClientOrderId, ct, id =>
+            {
+                requestId = id;
+                Guard?.EntrySending(entry, id, cross, OrderBuilder.StampMarkers(entry, id));
+            }, batch);
+        }
+        catch (CommandException) when (requestId is not null)
+        {
+            Guard?.EntryNotSent(requestId); // refused before the write (unstamped label): not pending
+            throw;
+        }
         if (!sent && requestId is not null) Guard?.EntryNotSent(requestId);
     }
 

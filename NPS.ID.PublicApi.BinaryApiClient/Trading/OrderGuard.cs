@@ -260,11 +260,11 @@ public sealed class OrderGuard
     // -------------------------------------------------------------------------
 
     /// <summary>Called just before an order entry goes out: its request is ours from now on (an ack may arrive at once).</summary>
-    public void EntrySending(OrderEntry entry, string requestId, bool cross = false)
+    public void EntrySending(OrderEntry entry, string requestId, bool cross = false, IReadOnlyList<string?>? markers = null)
     {
         if (!Enabled) return;
         Interlocked.Add(ref _entries, entry.Orders.Count); // the entry limit counts orders
-        _owned.Add(requestId, entry.MarketType, entry.Orders.Select(o => (o.PortfolioId, o.ClientOrderId)).ToList(), DateTime.UtcNow, cross);
+        _owned.Add(requestId, entry.MarketType, entry.Orders.Select((o, i) => new OwnedOrders.SlotOrder(o.PortfolioId, o.ClientOrderId, markers?[i], OwnedOrders.OrderFields.Of(o), o.Text)).ToList(), DateTime.UtcNow, cross);
     }
 
     /// <summary>The send did not happen (the send returned false): forget the request.</summary>

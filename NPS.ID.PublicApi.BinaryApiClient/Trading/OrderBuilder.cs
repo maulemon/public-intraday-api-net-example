@@ -19,7 +19,43 @@ public sealed class OrderBuilder(ContractCache contracts, ConfigurationCache con
     private const long DefaultQuantity = 3000;
     private const long DefaultUnitPrice = 2500;
     private const int DefaultGtdExpiryMinutes = 360;
-    private const string DefaultText = "Binary API example order";
+    /// <summary>Text of an order without <c>text=</c> until the request id exists: <see cref="StampMarkers"/> replaces it (a NUL cannot be typed, so a typed text never matches).</summary>
+    private const string MarkerPlaceholder = "\0bapi";
+
+    /// <summary>Last line of defence before the frame goes out: an order whose text still holds the placeholder was never stamped.</summary>
+    public static void RejectUnstamped(OrderEntry entry)
+    {
+        if (entry.Orders.Any(o => o.Text.Contains(MarkerPlaceholder, StringComparison.Ordinal)))
+            throw new CommandException("internal: unstamped label");
+    }
+
+    /// <summary>Keys of <c>order</c> (also each order of <c>batch</c> and the generator's <c>invalid.&lt;key&gt;</c>).</summary>
+    public static readonly string[] OrderKeys = ["side", "qty", "price", "contract", "portfolio", "area", "market", "tif", "expire", "expireAt", "state", "text", "clientOrderId"];
+
+    /// <summary>Keys of <c>modify</c>: the typed fields, <c>foreign</c>, and what an order not in the cache needs.</summary>
+    public static readonly string[] ModifyKeys = ["qty", "price", "tif", "expire", "expireAt", "text", "foreign", "contract", "portfolio", "market", "area", "side"];
+
+    /// <summary>Refuses a key that is not in <paramref name="allowed"/> (a typo would otherwise send the default, e.g. <c>qtty=50</c> sends qty 3000).</summary>
+    public static void RejectUnknownKeys(IEnumerable<string> keys, IEnumerable<string> allowed, string command)
+    {
+        var allowedList = allowed.ToList();
+        foreach (var k in keys)
+            if (!allowedList.Contains(k, StringComparer.OrdinalIgnoreCase))
+                throw new CommandException($"{command}: unknown key '{k}='; allowed: {string.Join("= ", allowedList)}= (and force).");
+    }
+
+    /// <summary>
+    /// Gives every order without <c>text=</c> its label <c>[bapi &lt;first 8 of requestId&gt;.&lt;index&gt;]</c> (the report echoes it, so a report is matched
+    /// to its order even without client order id). Returns the marker per order, null where the user typed <c>text=</c> (sent verbatim).
+    /// </summary>
+    public static IReadOnlyList<string?> StampMarkers(OrderEntry entry, string requestId)
+    {
+        var markers = new string?[entry.Orders.Count];
+        for (var i = 0; i < markers.Length; i++)
+            if (entry.Orders[i].Text == MarkerPlaceholder)
+                entry.Orders[i].Text = markers[i] = $"[bapi {requestId[..Math.Min(8, requestId.Length)]}.{i}]";
+        return markers;
+    }
 
     // -------------------------------------------------------------------------
     // Order entry
@@ -28,10 +64,12 @@ public sealed class OrderBuilder(ContractCache contracts, ConfigurationCache con
     /// <summary>
     /// Builds an <see cref="OrderEntry"/>. Without overrides a random tradable contract / portfolio /
     /// area is picked from the caches (requires <c>csub</c> and <c>cfgsub</c> to have delivered data).
-    /// Supported keys: side, qty, price, contract, portfolio, area, market, tif, expire (minutes), expireAt, state, text, clientOrderId (sent verbatim).
+    /// Supported keys: <see cref="OrderKeys"/> (expire in minutes, clientOrderId sent verbatim); any other key is refused.
+    /// Without <c>text=</c> the text is a placeholder until <see cref="StampMarkers"/> runs (the request id is created at send).
     /// </summary>
     public OrderEntry BuildOrderEntry(IReadOnlyDictionary<string, string> o, out string clientOrderId, bool force = false)
     {
+        RejectUnknownKeys(o.Keys, OrderKeys, "order");
         var (contractId, portfolioId, areaId, market) = ResolveContractPortfolioArea(o);
 
         var side = o.TryGetValue("side", out var s) ? ParseEnum<OrderSide>(s, "ORDER_SIDE") : OrderSide.Sell;
@@ -54,7 +92,7 @@ public sealed class OrderBuilder(ContractCache contracts, ConfigurationCache con
             UnitPrice = ParseLong(o, "price", DefaultUnitPrice),
             State = state,
             TimeInForce = tif,
-            Text = o.GetValueOrDefault("text", DefaultText),
+            Text = o.GetValueOrDefault("text", MarkerPlaceholder),
         };
 
         if (tif == OrderTimeInForce.Gtd)
@@ -123,6 +161,7 @@ public sealed class OrderBuilder(ContractCache contracts, ConfigurationCache con
     /// </summary>
     public OrderModification BuildModify(string idOrAlias, IReadOnlyDictionary<string, string> o, bool force = false, bool foreign = false)
     {
+        RejectUnknownKeys(o.Keys, ModifyKeys, "modify");
         var oer = foreign ? TryResolve(idOrAlias) : ResolveOrder(idOrAlias);
         if (oer is null) return BuildUncachedModify(idOrAlias, o, force);
 

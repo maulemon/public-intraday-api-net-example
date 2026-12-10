@@ -268,4 +268,135 @@ public class OwnedOrdersTests
         o.ReportSeen(Report(900, "PD-1", portfolio: "OTHER"));
         Assert.Equal(1, o.PendingCount);
     }
+
+    // ---- NP: PENDING ack without an order id; the id first appears in the report (F7) ----
+
+    private static readonly OwnedOrders.OrderFields Fields = new(500, 8, OrderSide.Buy, 4200, 10, OrderTimeInForce.Gtd);
+
+    private static OrderExecutionReport Np(long orderId, string text = "", string client = "", string portfolio = "PF", long price = 4200) => new()
+    {
+        MarketType = MarketType.Local, OrderId = orderId, OriginalOrderId = orderId, ClientOrderId = client, PortfolioId = portfolio, Text = text,
+        ContractId = 500, DeliveryAreaId = 8, Side = OrderSide.Buy, UnitPrice = price, Quantity = 10, TimeInForce = OrderTimeInForce.Gtd,
+    };
+
+    private static OwnedOrders Slots(params (string RequestId, string? Marker)[] slots) => SlotsWithText(null, slots);
+
+    // text = what the entry sent: the marker, or the typed text when the slot has no marker
+    private static OwnedOrders SlotsWithText(string? typedText, params (string RequestId, string? Marker)[] slots)
+    {
+        var o = new OwnedOrders();
+        foreach (var (rid, marker) in slots)
+            o.Add(rid, MarketType.Local, [new OwnedOrders.SlotOrder("PF", "", marker, Fields, marker ?? typedText)], DateTime.UtcNow);
+        return o;
+    }
+
+    [Fact]
+    public void MarkerTextMakesReportOursWithEmptyClientIdAndCleanupHasIt()
+    {
+        var o = Slots(("r1", "[bapi 1970c457.0]"));
+        o.OnAck("r1", Ack(OrderAckState.Pending)); // NP: no order id
+        var r = Np(700, "[bapi 1970c457.0]", price: 1); // fields differ: only the label decides
+        Assert.True(o.IsOurs(r));
+        o.ReportSeen(r);
+        Assert.Equal(0, o.PendingCount);
+        Assert.Empty(o.CleanupPlan([]));          // not a no-ack entry any more
+        Assert.True(o.IsOurs(Np(700)));           // known by order id: CleanupAsync lists it through OurActive and deactivates it by id
+        Assert.True(o.IsOurLeg(MarketType.Local, 700, null, "PF"));
+    }
+
+    [Fact]
+    public void FieldsMatchWhenTextWasGivenAndClientIdIsEmpty()
+    {
+        var o = SlotsWithText("my text", ("r1", null));
+        Assert.True(o.IsOurs(Np(701, "my text")));
+        o.ReportSeen(Np(701, "my text"));
+        Assert.Equal(0, o.PendingCount);
+    }
+
+    [Fact]
+    public void TwoIdenticalSlotsAreClaimedOncePerReport()
+    {
+        var o = Slots(("r1", null), ("r2", null));
+        Assert.True(o.IsOurs(Np(1)));
+        Assert.True(o.IsOurs(Np(2)));            // claimed before the first ReportSeen: must take the other slot
+        Assert.False(o.IsOurs(Np(3)));           // no third slot
+        o.ReportSeen(Np(2));
+        o.ReportSeen(Np(1));
+        Assert.Equal(0, o.PendingCount);
+        o.ReportSeen(Np(1));                     // a later report of order 1 consumes nothing more
+        Assert.True(o.IsOurs(Np(1)));
+    }
+
+    [Fact]
+    public void LaterReportOfAKnownOrderDoesNotConsumeAnotherSlot()
+    {
+        var o = Slots(("r1", null), ("r2", null));
+        Assert.True(o.IsOurs(Np(1)));
+        o.ReportSeen(Np(1));
+        Assert.True(o.IsOurs(Np(1)));
+        o.ReportSeen(Np(1));
+        Assert.Equal(1, o.PendingCount);
+    }
+
+    [Fact]
+    public void ForeignReportWithSameFieldsInAnotherPortfolioIsNotOurs()
+    {
+        var o = Slots(("r1", "[bapi 1970c457.0]"));
+        Assert.False(o.IsOurs(Np(900, portfolio: "OTHER")));
+        o.ReportSeen(Np(900, portfolio: "OTHER"));
+        Assert.Equal(1, o.PendingCount);
+    }
+
+    [Fact]
+    public void ForeignReportWithSameFieldsIsNotOursWhenOurSlotAlreadyHasItsOrderId()
+    {
+        var o = Slots(("r1", null));
+        o.OnAck("r1", Ack(OrderAckState.Pending, 100));
+        Assert.False(o.IsOurs(Np(900)));
+    }
+
+    [Fact]
+    public void OldestSlotIsTakenFirst()
+    {
+        var o = new OwnedOrders();
+        var t = DateTime.UtcNow;
+        o.Add("late", MarketType.Local, [new OwnedOrders.SlotOrder("PF", "", null, Fields)], t.AddSeconds(5));
+        o.Add("early", MarketType.Local, [new OwnedOrders.SlotOrder("PF", "", null, Fields)], t);
+        Assert.True(o.IsOurs(Np(1)));
+        o.ReportSeen(Np(1));
+        Assert.Equal("late", o.PendingSnapshot().Single().RequestId);
+    }
+
+    [Fact]
+    public void ForeignOrderWithSameFieldsButOtherTextDoesNotTakeOurSlotAndOurReportStillMatches()
+    {
+        var o = SlotsWithText("mine", ("r1", null));
+        Assert.False(o.IsOurs(Np(900, "colleague")));
+        o.ReportSeen(Np(900, "colleague"));
+        Assert.Equal(1, o.PendingCount);
+        var mine = Np(701, "mine");
+        Assert.True(o.IsOurs(mine));
+        o.ReportSeen(mine);
+        Assert.Equal(0, o.PendingCount);
+    }
+
+    [Fact]
+    public void ReportWithoutTextStillFieldMatches()
+    {
+        var o = SlotsWithText("mine", ("r1", null));
+        Assert.True(o.IsOurs(Np(702)));
+    }
+
+    [Fact]
+    public void StaleSlotDoesNotFieldMatchButKeepsItsMarkerMatchAndStaysPending()
+    {
+        var now = DateTime.UtcNow;
+        var o = new OwnedOrders(() => now);
+        o.Add("r1", MarketType.Local, [new OwnedOrders.SlotOrder("PF", "", "[bapi 1970c457.0]", Fields, "[bapi 1970c457.0]")], now);
+        o.Add("r2", MarketType.Local, [new OwnedOrders.SlotOrder("PF", "", null, Fields, null)], now);
+        now = now.AddSeconds(61);
+        Assert.False(o.IsOurs(Np(1)));
+        Assert.Equal(2, o.PendingCount);                                  // not dropped: cleanup still lists them
+        Assert.True(o.IsOurs(Np(2, "[bapi 1970c457.0]", price: 1)));     // rule (b) has no age limit
+    }
 }

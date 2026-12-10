@@ -62,6 +62,8 @@ public static class BatchBuilder
     {
         if (!int.TryParse(d["n"], out var n) || n < 1 || n > MaxOrders) throw new CommandException($"batch: n must be 1..{MaxOrders}.");
         d.Remove("n");
+        OrderBuilder.RejectUnknownKeys(d.Keys.Select(k => k.StartsWith("invalid.", StringComparison.OrdinalIgnoreCase) ? k["invalid.".Length..] : k)
+            , [.. OrderBuilder.OrderKeys, "invalid"], "batch generator");
         var invalidOverrides = d.Where(kv => kv.Key.StartsWith("invalid.", StringComparison.OrdinalIgnoreCase))
             .ToDictionary(kv => kv.Key["invalid.".Length..], kv => kv.Value, StringComparer.OrdinalIgnoreCase);
         foreach (var k in d.Keys.Where(k => k.StartsWith("invalid.", StringComparison.OrdinalIgnoreCase)).ToList()) d.Remove(k);

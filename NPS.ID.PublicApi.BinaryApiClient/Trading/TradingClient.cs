@@ -263,6 +263,7 @@ public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClien
     {
         var requestId = NewRequestId();
         beforeSend?.Invoke(requestId);
+        if (request.Entry is { } entry) OrderBuilder.RejectUnstamped(entry); // after beforeSend, which stamps the label
         var sent = await SendAsync(new ClientFrame { RequestId = requestId, TradingRequest = request }, ct);
         if (sent) Log("REQUEST", $"request_id={requestId} {description}");
         return sent ? requestId : null;
