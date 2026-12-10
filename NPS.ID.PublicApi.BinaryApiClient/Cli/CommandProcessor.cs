@@ -33,11 +33,14 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
 
     public async Task<CommandResult> ExecuteAsync(string line, CancellationToken ct)
     {
-        var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (parts.Length == 0) return new CommandResult(false, false, "Empty command.", [], []);
+        IReadOnlyList<string> parts;
+        // send / mark take raw text (JSON has quotes): they keep the plain whitespace split.
+        try { parts = CommandLine.IsRawTextCommand(line) ? line.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) : CommandLine.Split(line); }
+        catch (CommandException ex) { return new CommandResult(false, false, ex.Message, [], []); }
+        if (parts.Count == 0) return new CommandResult(false, false, "Empty command.", [], []);
 
         var command = parts[0].ToLowerInvariant();
-        var args = parts[1..];
+        var args = parts.Skip(1).ToArray();
 
         await _gate.WaitAsync(ct);
         using var capture = new CommandCapture();
@@ -95,7 +98,7 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
             // ---------------- Trading requests ----------------
             case "order":
             {
-                var entry = Orders.BuildOrderEntry(ParseOverrides(args), out var clientOrderId);
+                var entry = Orders.BuildOrderEntry(CommandLine.ParseOverrides(args), out var clientOrderId);
                 Guard?.CheckEntry(entry); // R-42: throws when refused
                 if (await Trd.SendOrderEntryAsync(entry, clientOrderId, ct)) Guard?.EntrySent(entry, clientOrderId);
                 break;
@@ -103,7 +106,7 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
             case "modify":
             {
                 if (args.Length == 0) throw new CommandException("Usage: modify <orderId|clientOrderId|last> [qty=..] [price=..] [tif=..] [expire=<min>] [text=..]");
-                var modification = Orders.BuildModify(args[0], ParseOverrides(args[1..]));
+                var modification = Orders.BuildModify(args[0], CommandLine.ParseOverrides(args[1..]));
                 Guard?.CheckModify(modification);
                 if (await Trd.SendModificationAsync(modification, ct)) Guard?.ModifySent();
                 break;
@@ -439,19 +442,6 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
             : throw new CommandException($"Usage: {command} [snapshotSize]");
     }
 
-    private static Dictionary<string, string> ParseOverrides(string[] args)
-    {
-        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var arg in args)
-        {
-            var idx = arg.IndexOf('=');
-            if (idx <= 0 || idx == arg.Length - 1)
-                throw new CommandException($"Expected key=value but got '{arg}'.");
-            result[arg[..idx]] = arg[(idx + 1)..];
-        }
-        return result;
-    }
-
     // -------------------------------------------------------------------------
     // Help
     // -------------------------------------------------------------------------
@@ -489,7 +479,7 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
               tlsub | tlunsub        Throttling limits
               cfgsub | cfgunsub      Configuration / user profile (required before 'order' can auto-pick a portfolio)
               order [k=v ...]        Enter an order. Defaults: random tradable contract & portfolio, SELL LIMIT GFS qty=3000 price=2500.
-                                     Keys: side=buy|sell qty= price= contract= portfolio= area= market=local|xbid
+                                     Keys: side=buy|sell qty= price= contract= portfolio= area= market=local|xbid clientOrderId=<verbatim, "" ok>
                                            tif=ioc|fok|gtd|gfs expire=<minutes, GTD only> state=acti|hibe text=
               modify <id> [k=v ...]  Modify a cached order (<id> = order_id, client_order_id or 'last'). Keys: qty price tif expire text
               deac <id>              Deactivate a cached order

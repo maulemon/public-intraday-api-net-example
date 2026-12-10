@@ -28,7 +28,7 @@ public sealed class OrderBuilder(ContractCache contracts, ConfigurationCache con
     /// <summary>
     /// Builds an <see cref="OrderEntry"/>. Without overrides a random tradable contract / portfolio /
     /// area is picked from the caches (requires <c>csub</c> and <c>cfgsub</c> to have delivered data).
-    /// Supported keys: side, qty, price, contract, portfolio, area, market, tif, expire (minutes), state, text.
+    /// Supported keys: side, qty, price, contract, portfolio, area, market, tif, expire (minutes), state, text, clientOrderId (sent verbatim).
     /// </summary>
     public OrderEntry BuildOrderEntry(IReadOnlyDictionary<string, string> o, out string clientOrderId)
     {
@@ -40,7 +40,7 @@ public sealed class OrderBuilder(ContractCache contracts, ConfigurationCache con
                  : OrderTimeInForce.Gfs;
         var state = o.TryGetValue("state", out var st) ? ParseEnum<OrderEntryState>(st, "ORDER_ENTRY_STATE") : OrderEntryState.Acti;
 
-        clientOrderId = Guid.NewGuid().ToString();
+        clientOrderId = o.TryGetValue("clientOrderId", out var cid) ? cid : Guid.NewGuid().ToString(); // verbatim, no checks
 
         var order = new Order
         {

@@ -28,6 +28,11 @@
   <!-- Only the pure rule code is linked, not the client project: a project reference would copy the client's
        appsettings files (including the git-ignored appsettings.local.json) into this output folder. -->
   <ItemGroup>
+    <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Cli\CommandLine.cs" Link="Linked\CommandLine.cs" />
+    <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Trading\OrderBuilder.cs" Link="Linked\OrderBuilder.cs" />
+    <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Trading\OrderCache.cs" Link="Linked\OrderCache.cs" />
+    <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Trading\ConfigurationCache.cs" Link="Linked\ConfigurationCache.cs" />
+    <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Pmd\ContractCache.cs" Link="Linked\ContractCache.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\AppConfig.cs" Link="Linked\AppConfig.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Connection\StartupGate.cs" Link="Linked\StartupGate.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Connection\StartupRunner.cs" Link="Linked\StartupRunner.cs" />

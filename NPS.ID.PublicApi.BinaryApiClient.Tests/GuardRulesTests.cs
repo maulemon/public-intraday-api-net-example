@@ -1,7 +1,7 @@
 using NPS.ID.PublicApi.BinaryApiClient;
 using NPS.ID.PublicApi.BinaryApiClient.Trading;
 using NPS.Intraday.Edge.Trading.V2;
-using Pmd = NPS.Intraday.Edge.PMD.V2;
+using PmdV2 = NPS.Intraday.Edge.PMD.V2;
 
 namespace NPS.ID.PublicApi.BinaryApiClient.Tests;
 
@@ -34,18 +34,18 @@ public class GuardRulesTests
         return s;
     }
 
-    private static Pmd.Contract Contract(Pmd.MarketType market = Pmd.MarketType.Local, double hoursAhead = 13, int area = 33,
-        Pmd.ContractState state = Pmd.ContractState.Acti) => new()
+    private static PmdV2.Contract Contract(PmdV2.MarketType market = PmdV2.MarketType.Local, double hoursAhead = 13, int area = 33,
+        PmdV2.ContractState state = PmdV2.ContractState.Acti) => new()
     {
         ContractId = 1004, MarketType = market, DeliveryStartMs = Now.AddHours(hoursAhead).ToUnixTimeMilliseconds(),
-        DeliveryAreaStates = { new Pmd.ContractDeliveryAreaState { DeliveryAreaId = area, State = state } },
+        DeliveryAreaStates = { new PmdV2.ContractDeliveryAreaState { DeliveryAreaId = area, State = state } },
     };
 
     private static GuardRequest Buy(long price = 10, long qty = 1000) =>
         new("order", MarketType.Local, 33, 1004, OrderSide.Buy, price, qty, OrderTimeInForce.Gtd,
             Now.AddMinutes(55).ToUnixTimeMilliseconds(), "PF-TEST");
 
-    private static GuardContext Context(Pmd.Contract? contract = null, long? bid = null, long? ask = null, bool areaKnown = true) =>
+    private static GuardContext Context(PmdV2.Contract? contract = null, long? bid = null, long? ask = null, bool areaKnown = true) =>
         new("wss://intraday-trading-api-binary-ws.test.nordpoolgroup.com/api/v2/{0}", Now, contract ?? Contract(),
             areaKnown, bid, ask, [], 0, 0, 0, false);
 
@@ -61,7 +61,7 @@ public class GuardRulesTests
 
     [Fact] public void Allowed_xbid_no1() =>
         Assert.Equal("ok", Rule(Buy(price: 100) with { Market = MarketType.Xbid, Area = 3 },
-            Context(Contract(Pmd.MarketType.Xbid, hoursAhead: 4, area: 3), bid: 14373, ask: 41850)));
+            Context(Contract(PmdV2.MarketType.Xbid, hoursAhead: 4, area: 3), bid: 14373, ask: 41850)));
 
     [Fact] public void Allowed_modify() =>
         Assert.Equal("ok", Rule(Buy() with { Cmd = "modify", OrderId = 9000001 }, Context() with { ActiveOrders = 3, Entries = 20 }));
@@ -90,7 +90,7 @@ public class GuardRulesTests
         Assert.Equal("contract-state", Rule(Buy(), Context() with { Contract = null }));
 
     [Fact] public void Contract_state_not_acti() =>
-        Assert.Equal("contract-state", Rule(Buy(), Context(Contract(state: Pmd.ContractState.Hibe))));
+        Assert.Equal("contract-state", Rule(Buy(), Context(Contract(state: PmdV2.ContractState.Hibe))));
 
     [Fact] public void Contract_state_other_area() =>
         Assert.Equal("contract-state", Rule(Buy(), Context(Contract(area: 8))));

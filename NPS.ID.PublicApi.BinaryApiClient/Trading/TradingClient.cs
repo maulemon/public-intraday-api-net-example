@@ -222,7 +222,7 @@ public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClien
             $"contract={string.Join(",", order.ContractIds)} side={order.Side} type={order.Type} qty={order.Quantity} " +
             $"price={order.UnitPrice} tif={order.TimeInForce} state={order.State}" +
             (order.HasExpireTimeMs ? $" expire={Format.Time(order.ExpireTimeMs)}" : "") +
-            $" client_order_id={clientOrderId}";
+            $" client_order_id=[{clientOrderId}]";
 
         if (!await SendTradingRequestAsync(new TradingRequest { Entry = entry }, description, ct)) return false;
         Orders.LastEnteredClientOrderId = clientOrderId;
