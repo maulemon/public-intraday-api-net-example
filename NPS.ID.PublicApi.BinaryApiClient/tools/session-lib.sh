@@ -140,7 +140,7 @@ g1_cut() {
   return $rc
 }
 
-# R-46: the reference client targets .NET 8 and needs NP's NuGet package (AGENTS.md §13). ref_client_build <proj> <log>
+# R-46: the reference client targets .NET 8 and needs NP's NuGet package (docs/unattended.md, session 5 setup). ref_client_build <proj> <log>
 # builds it, keeps the output in <log>; on failure sets REF_REASON and logs the last lines.
 ref_client_build() {
   local ref="$1" out="$2"

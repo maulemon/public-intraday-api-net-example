@@ -23,7 +23,7 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Control;
 ///   (JSON, or text for help) and then <c>responses/&lt;id&gt;.status</c> (HTTP-like code) — written last, the
 ///   completion marker — and renames the request to <c>.done</c>.</item>
 /// </list>
-/// <c>bapi.sh</c> in the control folder wraps this. See AGENTS.md for the command reference.
+/// <c>bapi.sh</c> in the control folder wraps this. See docs/bapi.md and docs/commands.md (AGENTS.md index) for the command reference.
 /// </summary>
 public sealed class ControlServer(
     ControlSettings settings,
@@ -539,20 +539,11 @@ public sealed class ControlServer(
     // -------------------------------------------------------------------------
 
     /// <summary>
-    /// Installs the agent kit next to the requests: bapi.sh (client), README.md (agent guide = AGENTS.md),
-    /// session_report.py and extract_evidence.py (offline analysis). Overwritten on every start so it always matches
-    /// this build.
+    /// Installs the agent kit next to the requests: bapi.sh (client), README.md (agent guide = AGENTS.md), docs/*.md
+    /// (its topic files), session_report.py and extract_evidence.py (offline analysis). Overwritten on every start so
+    /// it always matches this build.
     /// </summary>
-    private void InstallClientScript()
-    {
-        foreach (var name in new[] { "bapi.sh", "README.md", "session_report.py", "extract_evidence.py" })
-        {
-            using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(name);
-            if (stream is null) continue;
-            using var reader = new StreamReader(stream);
-            File.WriteAllText(Path.Combine(Root, name), reader.ReadToEnd().Replace("\r\n", "\n"));
-        }
-    }
+    private void InstallClientScript() => AgentKit.Install(Root);
 
     /// <summary>Reads a parameter as string whether it was sent as a JSON string, number or bool.</summary>
     private static string? Str(JsonElement r, string name) =>

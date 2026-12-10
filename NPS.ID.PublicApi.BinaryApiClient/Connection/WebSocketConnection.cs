@@ -752,7 +752,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             throw new ArgumentException("Usage: conn <pmd|trd|pmd2|stomp> cut on|off");
         var script = Blackhole?.Script;
         if (string.IsNullOrWhiteSpace(script))
-            throw new InvalidOperationException("conn … cut is disabled: set BinaryApi:Blackhole:Script (see AGENTS.md, R-44).");
+            throw new InvalidOperationException("conn … cut is disabled: set BinaryApi:Blackhole:Script (see docs/commands.md and docs/operations.md, R-44).");
 
         string local, remote;
         string? session;

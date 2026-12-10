@@ -10,7 +10,7 @@ public static class BlackholeRunner
     /// <summary>The script path, or an exception when <c>Blackhole:Script</c> is not set.</summary>
     public static string RequireScript(BlackholeSettings? settings, string what) =>
         string.IsNullOrWhiteSpace(settings?.Script)
-            ? throw new InvalidOperationException($"{what} is disabled: set BinaryApi:Blackhole:Script (see AGENTS.md, R-44).")
+            ? throw new InvalidOperationException($"{what} is disabled: set BinaryApi:Blackhole:Script (see docs/commands.md and docs/operations.md, R-44).")
             : settings.Script;
 
     public static async Task<(int Exit, string Output)> RunAsync(BlackholeSettings settings, IEnumerable<string> args,

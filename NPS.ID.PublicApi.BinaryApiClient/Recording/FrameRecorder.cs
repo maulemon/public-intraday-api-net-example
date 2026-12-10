@@ -29,7 +29,7 @@ public sealed record FrameMeta(byte[] Raw, int Fragments, string? WsSession, boo
 /// <item><c>session.json</c>, <c>schema/</c> — run manifest and the exact compiled protobuf schema</item>
 /// </list>
 /// Older events can be read back from disk (<see cref="ScanDisk"/>) through a seq → file offset index.
-/// See AGENTS.md for the line format.
+/// See docs/events.md for the line format.
 /// </summary>
 public sealed class FrameRecorder : IAsyncDisposable
 {

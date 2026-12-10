@@ -2,7 +2,7 @@
 
 `binapi-az.sh` operates the two Container Apps `ca-binapi-mt` and `ca-binapi-prod` (resource group
 `rsg-euwe-np-binary-poc`). Run it from Git Bash; it needs `az` (logged in), `python`, `git`. Usage: see the header of
-the script, and the agent guide `NPS.ID.PublicApi.BinaryApiClient/AGENTS.md` section 15 (rules, approvals, cache layout).
+the script, and the agent guide `NPS.ID.PublicApi.BinaryApiClient/docs/azure.md` (rules, approvals, cache layout).
 
 - Infra: `main.bicep`, `modules/`, `main.parameters.json`. First deploy in two steps: `deploy --infra-only`, set the
   Key Vault secrets, then `deploy`. `deploy` keeps each app's current image (it reads it and passes `-p image=`); it

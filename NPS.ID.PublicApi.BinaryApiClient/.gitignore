@@ -8,6 +8,7 @@ appsettings.local.json
 /control/evidence/
 /control/bapi.sh
 /control/README.md
+/control/docs/
 /control/session_report.py
 /control/extract_evidence.py
 

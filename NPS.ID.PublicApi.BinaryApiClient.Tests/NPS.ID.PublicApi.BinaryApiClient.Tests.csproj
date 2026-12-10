@@ -32,6 +32,7 @@
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Cli\CommandCapture.cs" Link="Linked\CommandCapture.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Recording\CompactRule.cs" Link="Linked\CompactRule.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Control\FilterArgs.cs" Link="Linked\FilterArgs.cs" />
+    <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Control\AgentKit.cs" Link="Linked\AgentKit.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Connection\LoginRefusal.cs" Link="Linked\LoginRefusal.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Control\StatusWarnings.cs" Link="Linked\StatusWarnings.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Control\TradingIds.cs" Link="Linked\TradingIds.cs" />

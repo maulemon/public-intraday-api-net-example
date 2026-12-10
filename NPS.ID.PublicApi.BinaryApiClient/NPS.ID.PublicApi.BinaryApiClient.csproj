@@ -33,6 +33,8 @@
     <EmbeddedResource Include="tools\session_report.py" LogicalName="session_report.py" />
     <EmbeddedResource Include="tools\extract_evidence.py" LogicalName="extract_evidence.py" />
     <EmbeddedResource Include="AGENTS.md" LogicalName="README.md" />
+    <!-- Topic files of the agent guide, installed into the control folder as docs/*.md -->
+    <EmbeddedResource Include="docs\*.md" LogicalName="docs/%(Filename)%(Extension)" />
   </ItemGroup>
 
   <ItemGroup>

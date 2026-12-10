@@ -9,7 +9,7 @@
 #   binapi-az.sh logs <mt|prod> [--follow]
 #   binapi-az.sh bapi <mt|prod> <bapi.sh arguments...>    same arguments, output and exit codes as bapi.sh
 #   binapi-az.sh pull <mt|prod> [session|latest] [file-pattern]
-# deploy, build and start change Azure: only with Mau's go (AGENTS.md section 15). Never trades (A33).
+# deploy, build and start change Azure: only with Mau's go (NPS.ID.PublicApi.BinaryApiClient/docs/azure.md). Never trades (A33).
 set -euo pipefail
 
 SUB=39c00be2-0553-4124-b50b-9f29eb647dd8        # subscription of the RG
@@ -235,7 +235,7 @@ cmd_logs() {
   az_ containerapp logs show -n "$(app "$e")" -g "$RG" --type console --tail 100 "${f[@]}"
 }
 
-# A33: never trade from Azure (AGENTS.md section 5 trading list). $1 = text; $2 = "script": scenario text, where
+# A33: never trade from Azure (docs/commands.md, the trading list). $1 = text; $2 = "script": scenario text, where
 # ${name} is replaced from the name=value arguments (rest of "$@") the way ScenarioRunner does, one pass.
 refuse_trading() {
   local line re='^[[:space:]]*(exec[[:space:]]+)?(order|batch|cross|modify|deac|badorder|badmodify|trading|oersub|oerunsub|ptsub|ptunsub|cfgsub|cfgunsub|tlsub|tlunsub|(conn|send|hb)[[:space:]]+trd|net[[:space:]]+cut[[:space:]].*trd)([[:space:]]|$)'
@@ -269,7 +269,7 @@ subst_vars() {
 # BINAPI_TIMING=1 prints the total ms on stderr.
 cmd_bapi() {
   local e=${1:-}; env_ok "$e"; shift; [ $# -ge 1 ] || die "usage: bapi <mt|prod> <bapi.sh arguments>"
-  [ "$1" != evidence ] || die "evidence runs on the recording: pull, then extract_evidence.py (AGENTS.md section 15)"
+  [ "$1" != evidence ] || die "evidence runs on the recording: pull, then extract_evidence.py (NPS.ID.PublicApi.BinaryApiClient/docs/azure.md)"
   if [ "$1" = exec ]; then refuse_trading "${*:2}" line; fi
   if [ "$1" = run ]; then   # send the script content, not a path the Azure client cannot read
     local a; for a in "$@"; do [[ "$a" != file=* ]] || die "use 'run <file>' (the content is checked and sent); file= is refused"; done
