@@ -15,7 +15,7 @@ public class CrossTests
     private static OrderExecutionReport Oer(long id, OrderSide side = OrderSide.Buy, string portfolio = "PF-TEST") => new()
     {
         OrderId = id, MarketType = MarketType.Local, DeliveryAreaId = 8, ContractId = 500, Side = side, UnitPrice = 4200, Quantity = 10, RemainingQuantity = 6,
-        PortfolioId = portfolio,
+        PortfolioId = portfolio, State = OrderState.Acti,
     };
 
     private static OrderCache Cache(params OrderExecutionReport[] reports)
@@ -47,6 +47,17 @@ public class CrossTests
         var t = CrossBuilder.Find("77", Cache(Oer(77)), _ => throw new InvalidOperationException("local view must not be asked"));
         Assert.True(t.FromCache);
         Assert.Equal((6L, 4200L, "PF-TEST", 8, 500L), (t.Quantity, t.Price, t.Portfolio, t.Area, t.ContractId));
+    }
+
+    [Fact] public void Inactive_cached_target_is_refused_and_active_passes()
+    {
+        var inactive = Oer(77);
+        inactive.State = OrderState.Iact;
+        var ex = Assert.Throws<CommandException>(() => CrossBuilder.Find("77", Cache(inactive), _ => null));
+        Assert.Contains("77", ex.Message);
+        Assert.Contains("not active", ex.Message);
+        Assert.Contains("IACT", ex.Message);
+        Assert.Equal(77, CrossBuilder.Find("77", Cache(Oer(77)), _ => null).OrderId);
     }
 
     [Fact] public void Target_from_the_local_view_when_not_cached()

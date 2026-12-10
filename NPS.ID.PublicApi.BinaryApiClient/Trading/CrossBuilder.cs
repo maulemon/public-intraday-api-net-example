@@ -13,11 +13,13 @@ public static class CrossBuilder
 {
     private static readonly string[] TypedKeys = ["qty", "tif", "portfolio", "area"];
 
-    /// <summary>The OER cache first, then the local view books of all subscribed areas (<paramref name="localView"/>); not found names both.</summary>
+    /// <summary>The OER cache first (a cached target must be ACTI, else a command error), then the local view books of all subscribed areas (<paramref name="localView"/>); not found names both.</summary>
     public static CrossTarget Find(string idText, OrderCache orders, Func<long, CrossTarget?> localView)
     {
         if (!long.TryParse(idText, out var id)) throw new CommandException($"cross needs a numeric order id, got '{idText}'.");
         var oer = orders.All.FirstOrDefault(o => o.OrderId == id);
+        if (oer is not null && oer.State != OrderState.Acti)
+            throw new CommandException($"cross target {id} is not active (state {oer.State.ToString().ToUpperInvariant()}).");
         if (oer is not null)
             return new CrossTarget(id, oer.MarketType, oer.DeliveryAreaId, oer.ContractId, oer.Side, oer.UnitPrice,
                 oer.HasRemainingQuantity ? oer.RemainingQuantity : oer.Quantity, oer.PortfolioId, true);
