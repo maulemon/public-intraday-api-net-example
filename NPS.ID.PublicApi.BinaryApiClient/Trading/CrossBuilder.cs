@@ -17,7 +17,9 @@ public static class CrossBuilder
     public static CrossTarget Find(string idText, OrderCache orders, Func<long, CrossTarget?> localView)
     {
         if (!long.TryParse(idText, out var id)) throw new CommandException($"cross needs a numeric order id, got '{idText}'.");
-        var oer = orders.All.FirstOrDefault(o => o.OrderId == id);
+        var matches = orders.All.Where(o => o.OrderId == id).ToList();
+        if (matches.Count > 1) throw new CommandException($"cross target {id} is ambiguous (several markets).");
+        var oer = matches.FirstOrDefault();
         if (oer is not null && oer.State != OrderState.Acti)
             throw new CommandException($"cross target {id} is not active (state {oer.State.ToString().ToUpperInvariant()}).");
         if (oer is not null)

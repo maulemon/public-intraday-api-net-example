@@ -97,7 +97,7 @@ public sealed class OrderGuard
     public void CheckCross(OrderEntry entry, CrossTarget target, bool force = false)
     {
         var o = entry.Orders[0];
-        var ours = target.FromCache ? _trading.Orders.All.FirstOrDefault(x => x.OrderId == target.OrderId) is { } oer && IsOurs(oer)
+        var ours = target.FromCache ? _trading.Orders.All.FirstOrDefault(x => x.OrderId == target.OrderId && x.MarketType == target.Market) is { } oer && IsOurs(oer)
             : _owned.IsOurLeg(target.Market, target.OrderId, null);
         var data = new Dictionary<string, object?>
         {
@@ -145,7 +145,7 @@ public sealed class OrderGuard
             var oer = FindOer(r, modification.MarketType);
             var ours = oer is not null ? IsOurs(oer)
                 : _owned.IsOurLeg(modification.MarketType, r.IdCase == OrderRef.IdOneofCase.OrderId ? r.OrderId : null,
-                    r.IdCase == OrderRef.IdOneofCase.ClientOrderId ? r.ClientOrderId : null);
+                    r.IdCase == OrderRef.IdOneofCase.ClientOrderId ? r.ClientOrderId : null, r.PortfolioId);
             if (ours && !foreign) continue;
             var request = new GuardRequest("deac", modification.MarketType, oer?.DeliveryAreaId ?? 0, oer?.ContractId ?? 0,
                 oer?.Side ?? OrderSide.Unspecified, 0, 0, OrderTimeInForce.Unspecified, null, r.PortfolioId,
@@ -318,8 +318,9 @@ public sealed class OrderGuard
         {
             long? refId = leg.HasRefOrderId ? leg.RefOrderId : null;
             var clientId = leg.HasClientOrderId ? leg.ClientOrderId : null;
-            if (!_owned.IsOurLeg(t.MarketType, refId, clientId)) continue;
-            if (_owned.IsCrossLeg(t.MarketType, refId, clientId)) _recorder.RecordControl(FrameRecorder.AllConnections, "guard.cross-fill", null, new { tradeId = t.TradeId, orderId = refId });
+            var portfolio = leg.HasPortfolioId ? leg.PortfolioId : null;
+            if (!_owned.IsOurLeg(t.MarketType, refId, clientId, portfolio)) continue;
+            if (_owned.IsCrossLeg(t.MarketType, refId, clientId, portfolio)) _recorder.RecordControl(FrameRecorder.AllConnections, "guard.cross-fill", null, new { tradeId = t.TradeId, orderId = refId });
             else Trip($"private trade {t.TradeId} on our order {leg.RefOrderId}");
         }
     }
@@ -359,8 +360,15 @@ public sealed class OrderGuard
             var pending = _owned.CleanupPlan(active.Select(o => o.OrderId).ToList());
 
             var deactivated = new List<string>();
+            var skipped = new List<string>();
             foreach (var o in active)
             {
+                // Safety net: never deactivate outside Guard:Portfolios, whatever made the order look ours.
+                if (_settings.Portfolios.Count > 0 && !_settings.Portfolios.Contains(o.PortfolioId))
+                {
+                    skipped.Add($"{o.OrderId}:portfolio-not-in-guard-list");
+                    continue;
+                }
                 var m = new OrderModification
                 {
                     MarketType = o.MarketType,
@@ -390,7 +398,7 @@ public sealed class OrderGuard
 
             var noAck = _owned.PendingSnapshot().Where(p => p.OrderId is null && !_owned.CanDeactivateByClientId(p))
                 .Select(p => new { reason = "no-ack", requestId = p.RequestId, index = p.Index, clientOrderId = p.ClientOrderId }).ToList();
-            var result = new { trigger, deactivated, stillActive, noAck };
+            var result = new { trigger, deactivated, stillActive, noAck, skipped };
             _recorder.RecordControl(FrameRecorder.AllConnections, "guard.cleanup", null, result);
             ConsoleIO.Write($"[GUARD] cleanup ({trigger}): deactivated [{string.Join(", ", deactivated)}], still active [{string.Join(", ", stillActive)}]");
             return result;

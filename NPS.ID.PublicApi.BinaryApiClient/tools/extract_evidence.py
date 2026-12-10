@@ -89,7 +89,7 @@ def frame_ids(obj, out=None):
     out = set() if out is None else out
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k in ID_KEYS and v not in ("", None):
+            if k in ID_KEYS and v not in ("", None) and not (k != "clientOrderId" and str(v) == "0"):  # numeric id 0 = unset (TradingIds.cs)
                 out.add(str(v))
             else:
                 frame_ids(v, out)

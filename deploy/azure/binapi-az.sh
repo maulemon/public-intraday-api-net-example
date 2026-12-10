@@ -238,7 +238,7 @@ cmd_logs() {
 # A33: never trade from Azure (AGENTS.md section 5 trading list). $1 = text; $2 = "script": scenario text, where
 # ${name} is replaced from the name=value arguments (rest of "$@") the way ScenarioRunner does, one pass.
 refuse_trading() {
-  local line re='^[[:space:]]*(exec[[:space:]]+)?(order|modify|deac|badorder|badmodify|trading|oersub|oerunsub|ptsub|ptunsub|cfgsub|cfgunsub|tlsub|tlunsub|(conn|send|hb)[[:space:]]+trd|net[[:space:]]+cut[[:space:]].*trd)([[:space:]]|$)'
+  local line re='^[[:space:]]*(exec[[:space:]]+)?(order|batch|cross|modify|deac|badorder|badmodify|trading|oersub|oerunsub|ptsub|ptunsub|cfgsub|cfgunsub|tlsub|tlunsub|(conn|send|hb)[[:space:]]+trd|net[[:space:]]+cut[[:space:]].*trd)([[:space:]]|$)'
   local text=$1 mode=${2:-}; shift 2 || shift $#
   declare -A V=(); local kv
   for kv in "$@"; do [[ "$kv" == *=* && "${kv%%=*}" != @(command|file|script|keepGoing|timeout) ]] && V[${kv%%=*}]=${kv#*=}; done

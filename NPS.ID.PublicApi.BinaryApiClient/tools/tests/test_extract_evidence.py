@@ -96,5 +96,18 @@ class TradingJson(unittest.TestCase):
         self.assertEqual((foreign["userId"], foreign["text"]), ("<company-user>", "<redacted>"))
 
 
+class FrameIds(unittest.TestCase):
+    def test_zero_order_id_does_not_link_but_zero_client_id_does(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("extract_evidence", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        req = {"orders": [{"clientOrderId": "0"}], "refs": [{"orderId": "0"}]}
+        rep = {"orderExecutionReports": [{"orderId": "0", "previousOrderId": 0, "originalOrderId": "0", "refOrderId": "0"}]}
+        self.assertEqual(mod.frame_ids(req), {"0"})  # clientOrderId "0" is valid
+        self.assertEqual(mod.frame_ids(rep), set())
+        self.assertFalse(mod.frame_ids({"refs": [{"orderId": "0"}]}) & mod.frame_ids(rep))
+
+
 if __name__ == "__main__":
     unittest.main()

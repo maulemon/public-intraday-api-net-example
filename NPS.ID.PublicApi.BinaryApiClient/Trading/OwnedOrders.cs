@@ -110,13 +110,13 @@ public sealed class OwnedOrders
         }
     }
 
-    /// <summary>Ours = known order id, a successor (original/previous id) of one, or a unique non-empty client order id.</summary>
+    /// <summary>Ours = known order id, a successor (original/previous id) of one, or an unacked slot of ours (see <see cref="UnackedSlot"/>).</summary>
     public bool IsOurs(OrderExecutionReport r)
     {
         lock (_lock)
         {
             if (_orderIds.Contains((r.MarketType, r.OrderId))) return true;
-            var ours = UniqueClientId(r.ClientOrderId)
+            var ours = UnackedSlot(r.ClientOrderId, r.MarketType, r.PortfolioId)
                        || _orderIds.Contains((r.MarketType, r.OriginalOrderId))
                        || (r.HasPreviousOrderId && _orderIds.Contains((r.MarketType, r.PreviousOrderId)));
             if (ours) _orderIds.Add((r.MarketType, r.OrderId));
@@ -124,11 +124,11 @@ public sealed class OwnedOrders
         }
     }
 
-    /// <summary>A private-trade leg is ours by order id or by a unique non-empty client order id.</summary>
-    public bool IsOurLeg(MarketType market, long? refOrderId, string? clientOrderId)
+    /// <summary>A private-trade leg is ours by order id or by an unacked slot of ours (<paramref name="portfolio"/> null = the leg names none: not compared).</summary>
+    public bool IsOurLeg(MarketType market, long? refOrderId, string? clientOrderId, string? portfolio = null)
     {
         lock (_lock)
-            return (refOrderId is { } id && _orderIds.Contains((market, id))) || UniqueClientId(clientOrderId);
+            return (refOrderId is { } id && _orderIds.Contains((market, id))) || UnackedSlot(clientOrderId, market, portfolio);
     }
 
     /// <summary>
@@ -141,18 +141,25 @@ public sealed class OwnedOrders
         lock (_lock)
             return _crossOrderIds.Contains((r.MarketType, r.OrderId)) || _crossOrderIds.Contains((r.MarketType, r.OriginalOrderId))
                    || (r.HasPreviousOrderId && _crossOrderIds.Contains((r.MarketType, r.PreviousOrderId)))
-                   || UnackedCrossClientId(r.ClientOrderId);
+                   || UnackedSlot(r.ClientOrderId, r.MarketType, r.PortfolioId, cross: true);
     }
 
     /// <summary>A private-trade leg of an order entered by <c>cross</c> (same rules as <see cref="IsCross"/>).</summary>
-    public bool IsCrossLeg(MarketType market, long? refOrderId, string? clientOrderId)
+    public bool IsCrossLeg(MarketType market, long? refOrderId, string? clientOrderId, string? portfolio = null)
     {
         lock (_lock)
-            return (refOrderId is { } id && _crossOrderIds.Contains((market, id))) || UnackedCrossClientId(clientOrderId);
+            return (refOrderId is { } id && _crossOrderIds.Contains((market, id))) || UnackedSlot(clientOrderId, market, portfolio, cross: true);
     }
 
-    private bool UnackedCrossClientId(string? id) =>
-        UniqueClientId(id) && _pending.Values.Any(p => p.OrderId is null && p.ClientOrderId == id && _crossRequests.Contains(p.RequestId));
+    /// <summary>
+    /// A client order id alone is not ownership (a foreign order may carry the same id): it counts only while one of our slots has
+    /// no order id yet, the same client order id, market and portfolio (<paramref name="portfolio"/> null = not compared), and the id is unique among our entries.
+    /// </summary>
+    private bool UnackedSlot(string? id, MarketType market, string? portfolio, bool cross = false) =>
+        UniqueClientId(id) && _pending.Values.Any(p => SlotMatches(p, id!, market, portfolio) && (!cross || _crossRequests.Contains(p.RequestId)));
+
+    private static bool SlotMatches(Pending p, string id, MarketType market, string? portfolio) =>
+        p.OrderId is null && p.ClientOrderId == id && p.Market == market && (portfolio is null || p.Portfolio == portfolio);
 
     /// <summary>An execution report of one of our orders arrived: its entry is no longer pending.</summary>
     public void ReportSeen(OrderExecutionReport r)
@@ -160,12 +167,13 @@ public sealed class OwnedOrders
         lock (_lock)
         {
             var unique = UniqueClientId(r.ClientOrderId);
+            bool ByClient(Pending p) => unique && SlotMatches(p, r.ClientOrderId, r.MarketType, r.PortfolioId);
             foreach (var p in _pending.Values.ToList())
             {
                 // A report that arrives before the ack of a cross entry fixes its order id as cross, since the entry is dropped just below.
-                if (p.OrderId is null && unique && p.ClientOrderId == r.ClientOrderId && _crossRequests.Contains(p.RequestId))
+                if (ByClient(p) && _crossRequests.Contains(p.RequestId))
                     _crossOrderIds.Add((r.MarketType, r.OrderId));
-                if (p.OrderId == r.OrderId || p.OrderId == r.OriginalOrderId || (p.OrderId is null && unique && p.ClientOrderId == r.ClientOrderId))
+                if (p.OrderId == r.OrderId || p.OrderId == r.OriginalOrderId || ByClient(p))
                     Drop(p);
             }
         }

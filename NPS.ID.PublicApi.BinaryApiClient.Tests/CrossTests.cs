@@ -49,15 +49,27 @@ public class CrossTests
         Assert.Equal((6L, 4200L, "PF-TEST", 8, 500L), (t.Quantity, t.Price, t.Portfolio, t.Area, t.ContractId));
     }
 
-    [Fact] public void Inactive_cached_target_is_refused_and_active_passes()
+    [Theory]
+    [InlineData(OrderState.Iact)]
+    [InlineData(OrderState.Hibe)]
+    [InlineData(OrderState.Unspecified)]
+    public void Inactive_cached_target_is_refused_and_active_passes(OrderState state)
     {
         var inactive = Oer(77);
-        inactive.State = OrderState.Iact;
+        inactive.State = state;
         var ex = Assert.Throws<CommandException>(() => CrossBuilder.Find("77", Cache(inactive), _ => null));
         Assert.Contains("77", ex.Message);
         Assert.Contains("not active", ex.Message);
-        Assert.Contains("IACT", ex.Message);
+        Assert.Contains(state.ToString().ToUpperInvariant(), ex.Message);
         Assert.Equal(77, CrossBuilder.Find("77", Cache(Oer(77)), _ => null).OrderId);
+    }
+
+    [Fact] public void Target_id_cached_in_several_markets_is_ambiguous()
+    {
+        var xbid = Oer(77);
+        xbid.MarketType = MarketType.Xbid;
+        var ex = Assert.Throws<CommandException>(() => CrossBuilder.Find("77", Cache(Oer(77), xbid), _ => null));
+        Assert.Contains("ambiguous", ex.Message);
     }
 
     [Fact] public void Target_from_the_local_view_when_not_cached()
@@ -190,14 +202,14 @@ public class CrossTests
     {
         var o = new OwnedOrders();
         o.Add("rc", MarketType.Local, [("PF", "cc")], DateTime.UtcNow, cross: true);
-        Assert.True(o.IsCross(new OrderExecutionReport { MarketType = MarketType.Local, OrderId = 5, ClientOrderId = "cc" }));
+        Assert.True(o.IsCross(new OrderExecutionReport { MarketType = MarketType.Local, OrderId = 5, ClientOrderId = "cc", PortfolioId = "PF" }));
         o.Remove("rc");
-        Assert.False(o.IsCross(new OrderExecutionReport { MarketType = MarketType.Local, OrderId = 5, ClientOrderId = "cc" }));
+        Assert.False(o.IsCross(new OrderExecutionReport { MarketType = MarketType.Local, OrderId = 5, ClientOrderId = "cc", PortfolioId = "PF" }));
     }
 
     private static OrderExecutionReport Rep(long id, string cid = "", long? previous = null)
     {
-        var r = new OrderExecutionReport { MarketType = MarketType.Local, OrderId = id, OriginalOrderId = id, ClientOrderId = cid };
+        var r = new OrderExecutionReport { MarketType = MarketType.Local, OrderId = id, OriginalOrderId = id, ClientOrderId = cid, PortfolioId = "PF" };
         if (previous is { } p) r.PreviousOrderId = p;
         return r;
     }

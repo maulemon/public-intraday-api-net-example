@@ -13,8 +13,8 @@ public class OwnedOrdersTests
         return new TradingAckPayload { Acks = { a } };
     }
 
-    private static OrderExecutionReport Report(long orderId, string clientOrderId = "", long? original = null) =>
-        new() { MarketType = MarketType.Local, OrderId = orderId, ClientOrderId = clientOrderId, OriginalOrderId = original ?? orderId };
+    private static OrderExecutionReport Report(long orderId, string clientOrderId = "", long? original = null, string portfolio = "PF") =>
+        new() { MarketType = MarketType.Local, OrderId = orderId, ClientOrderId = clientOrderId, OriginalOrderId = original ?? orderId, PortfolioId = portfolio };
 
     private static OwnedOrders One(string requestId, string clientId)
     {
@@ -117,7 +117,7 @@ public class OwnedOrdersTests
         var o = One("r1", "c1");
         o.OnAck("r1", Ack(OrderAckState.Pending, 100));
         Assert.True(o.IsOurLeg(MarketType.Local, 100, null));
-        Assert.True(o.IsOurLeg(MarketType.Local, null, "c1"));
+        Assert.False(o.IsOurLeg(MarketType.Local, null, "c1")); // acked: a client id alone no longer matches
         Assert.False(o.IsOurLeg(MarketType.Local, 5, ""));
     }
 
@@ -228,5 +228,44 @@ public class OwnedOrdersTests
         Assert.True(o.IsOurs(Report(5)));
         Assert.True(o.IsOurs(Report(6)));
         Assert.Equal(2, o.PendingCount);
+    }
+
+    [Fact]
+    public void ForeignReportWithOurClientIdInAnotherPortfolioIsNeverOurs()
+    {
+        var o = One("r1", "PD-1");
+        Assert.False(o.IsOurs(Report(900, "PD-1", portfolio: "OTHER")));
+        Assert.False(o.IsOurLeg(MarketType.Local, null, "PD-1", "OTHER"));
+        o.OnAck("r1", Ack(OrderAckState.Pending, 100));
+        Assert.False(o.IsOurs(Report(900, "PD-1", portfolio: "OTHER")));
+        Assert.True(o.IsOurs(Report(100, "PD-1")));
+    }
+
+    [Fact]
+    public void ForeignReportWithOurClientIdAndPortfolioAfterOurAckIsNotOurs()
+    {
+        var o = One("r1", "PD-1");
+        o.OnAck("r1", Ack(OrderAckState.Pending, 100));
+        Assert.False(o.IsOurs(Report(900, "PD-1")));
+        Assert.False(o.IsOurLeg(MarketType.Local, 900, "PD-1", "PF"));
+    }
+
+    [Fact]
+    public void OwnReportBeforeTheAckInTheSamePortfolioIsStillOurs()
+    {
+        var o = One("r1", "PD-1");
+        var r = Report(100, "PD-1");
+        Assert.True(o.IsOurs(r));
+        o.ReportSeen(r);
+        Assert.Equal(0, o.PendingCount);
+        Assert.True(o.IsOurs(Report(100, "PD-1")));
+    }
+
+    [Fact]
+    public void ForeignReportDoesNotDropOurPendingSlot()
+    {
+        var o = One("r1", "PD-1");
+        o.ReportSeen(Report(900, "PD-1", portfolio: "OTHER"));
+        Assert.Equal(1, o.PendingCount);
     }
 }
