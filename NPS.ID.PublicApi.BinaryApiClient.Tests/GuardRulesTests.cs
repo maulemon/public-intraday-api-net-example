@@ -109,6 +109,15 @@ public class GuardRulesTests
 
     [Fact] public void Expire_missing() => Assert.Equal("expire", Rule(Buy() with { ExpireTimeMs = null }, Context()));
 
+    [Theory]
+    [InlineData(OrderTimeInForce.Ioc)]
+    [InlineData(OrderTimeInForce.Fok)]
+    public void Ioc_and_fok_need_no_expiry(OrderTimeInForce tif) =>
+        Assert.Equal("ok", Rule(Buy() with { Tif = tif, ExpireTimeMs = null }, Context(), Settings(s => s.AllowedTif = ["GTD", "IOC", "FOK"])));
+
+    [Fact] public void Gfs_still_needs_expiry() =>
+        Assert.Equal("expire", Rule(Buy() with { Tif = OrderTimeInForce.Gfs, ExpireTimeMs = null }, Context(), Settings(s => s.AllowedTif = ["GFS"])));
+
     [Fact] public void Expire_too_far() =>
         Assert.Equal("expire", Rule(Buy() with { ExpireTimeMs = Now.AddMinutes(61).ToUnixTimeMilliseconds() }, Context()));
 

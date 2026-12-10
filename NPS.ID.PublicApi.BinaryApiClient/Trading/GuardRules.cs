@@ -112,11 +112,15 @@ public static class GuardRules
             if (!s.AllowedTif.Contains(tif, StringComparer.OrdinalIgnoreCase))
                 return No("tif", $"time in force {tif} is not in AllowedTif");
 
-            if (r.ExpireTimeMs is not { } expire)
-                return No("expire", "no expiry");
-            var expireIn = DateTimeOffset.FromUnixTimeMilliseconds(expire) - c.Now;
-            if (expireIn <= TimeSpan.Zero || expireIn > TimeSpan.FromMinutes(s.MaxExpireMinutes))
-                return No("expire", $"expiry in {expireIn.TotalMinutes:0.#} min, must be within 0..{s.MaxExpireMinutes} min");
+            // IOC and FOK never rest, so they need no expiry; GTD and GFS (rests to the end of the session) do.
+            if (r.Tif is not (OrderTimeInForce.Ioc or OrderTimeInForce.Fok))
+            {
+                if (r.ExpireTimeMs is not { } expire)
+                    return No("expire", "no expiry");
+                var expireIn = DateTimeOffset.FromUnixTimeMilliseconds(expire) - c.Now;
+                if (expireIn <= TimeSpan.Zero || expireIn > TimeSpan.FromMinutes(s.MaxExpireMinutes))
+                    return No("expire", $"expiry in {expireIn.TotalMinutes:0.#} min, must be within 0..{s.MaxExpireMinutes} min");
+            }
         }
 
         if (!c.AreaKnown)
