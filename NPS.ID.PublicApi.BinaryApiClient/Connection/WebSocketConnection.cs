@@ -31,6 +31,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     private volatile bool _givenUp;
     private volatile string? _endReason;
     private volatile string? _lastServerText;
+    private readonly LoginRefusal _loginRefusal = new();
     private int? _lastCloseStatus;
     private string? _lastCloseDescription;
     private TimeSpan _lastConnectedFor;
@@ -134,6 +135,12 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
         _lastFrameSeq = evt.Seq;
         _lastFrameType = evt.Type;
     }
+
+    /// <summary>When the latest connect was refused with "can login only once" (R9); null after the next accepted <c>connected</c>.</summary>
+    public DateTime? LoginRefusedAt => _loginRefusal.RefusedAt;
+
+    /// <summary>Every client's accepted <c>connected</c> calls this (R9).</summary>
+    protected void NoteAccepted() => _loginRefusal.Accepted();
 
     /// <summary>Access token of the current WebSocket (the latest one sent).</summary>
     protected string? CurrentToken => _currentToken;
@@ -345,6 +352,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
             _failures++;
             firstFailureAt ??= DateTime.UtcNow;
             var reason = _endReason ?? "error";
+            _loginRefusal.Refused(_lastServerText, DateTime.UtcNow);
 
             if (options.MaxAttempts > 0 && _failures >= options.MaxAttempts)
             {
@@ -1032,6 +1040,7 @@ public abstract class WebSocketConnection(string logPrefix, SsoClient ssoClient,
     /// </summary>
     protected async Task HandleConnectedAsync(CancellationToken ct)
     {
+        NoteAccepted();
         await ResubscribeOnReconnectAsync(ct);
 
         // P4: startup commands, after the resubscribe, off the receive loop (a command waits for this loop's frames).

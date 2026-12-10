@@ -91,6 +91,7 @@ public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClien
                 var c = serverFrame.Connected;
                 Log("CONNECTED",
                     $"heartbeat_interval_ms={c.HeartbeatIntervalMs} auto_hibe={c.AutoHibe} abort_existing={c.AbortExisting}");
+                NoteAccepted();
                 ArmSilenceFromHeartbeat(c.HeartbeatIntervalMs);
                 break;
             }

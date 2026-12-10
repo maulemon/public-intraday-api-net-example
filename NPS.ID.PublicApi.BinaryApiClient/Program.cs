@@ -97,7 +97,7 @@ if (settings.Stomp.Enabled) stomp.Start(cts.Token);
 
 if (settings.Control.Enabled)
 {
-    var control = new ControlServer(settings.Control, processor, recorder, connections, requestShutdown: cts.Cancel, environment: settings.Environment, stompSeparateUser: settings.StompSeparateUser, upload: upload);
+    var control = new ControlServer(settings.Control, processor, recorder, connections, requestShutdown: cts.Cancel, environment: settings.Environment, stompSeparateUser: settings.StompSeparateUser, upload: upload, tradingHost: settings.Trading.Host, guardEnabled: settings.Trading.Guard.Enabled);
     tasks.Add(control.RunAsync(cts.Token));
 }
 

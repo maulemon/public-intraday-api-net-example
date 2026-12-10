@@ -32,6 +32,8 @@
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Cli\CommandCapture.cs" Link="Linked\CommandCapture.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Recording\CompactRule.cs" Link="Linked\CompactRule.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Control\FilterArgs.cs" Link="Linked\FilterArgs.cs" />
+    <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Connection\LoginRefusal.cs" Link="Linked\LoginRefusal.cs" />
+    <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Control\StatusWarnings.cs" Link="Linked\StatusWarnings.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Control\TradingIds.cs" Link="Linked\TradingIds.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Trading\OrderBuilder.cs" Link="Linked\OrderBuilder.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Trading\BatchBuilder.cs" Link="Linked\BatchBuilder.cs" />
@@ -60,6 +62,7 @@
   <!-- The shipped example profile, loaded by UnattendedProfileTests. Never appsettings.local.json. -->
   <ItemGroup>
     <Content Include="..\NPS.ID.PublicApi.BinaryApiClient\appsettings.unattended.example.json" Link="appsettings.unattended.example.json" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\NPS.ID.PublicApi.BinaryApiClient\appsettings.pdtest.example.json" Link="appsettings.pdtest.example.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

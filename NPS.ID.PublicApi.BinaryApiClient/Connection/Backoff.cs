@@ -9,7 +9,7 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Connection;
 public sealed class BackoffOptions
 {
     public const string ThrottledText = "Login Throttling limit reached";
-    public const string LoginOnceText = "can login only once";
+    public const string LoginOnceText = LoginRefusal.Text;
 
     public int InitialDelayMs { get; set; } = 1000;
     public int MaxDelayMs { get; set; } = 30000;

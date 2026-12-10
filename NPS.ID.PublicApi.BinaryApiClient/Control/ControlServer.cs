@@ -33,7 +33,9 @@ public sealed class ControlServer(
     Action requestShutdown,
     string environment = "MemberTest",
     bool stompSeparateUser = false,
-    UploadService? upload = null)
+    UploadService? upload = null,
+    string tradingHost = "",
+    bool guardEnabled = false)
 {
     private readonly PmdClient pmd = connections.Pmd;
     private readonly TradingClient? trading = connections.Trading;
@@ -285,6 +287,9 @@ public sealed class ControlServer(
             hooks = trading.TestHooks,
         },
         guard = connections.Guard?.Status(),
+        warnings = StatusWarnings.Build(
+            [("PMD", pmd.LoginRefusedAt), ("PMD2", connections.Pmd2.LoginRefusedAt), ("STOMP", connections.Stomp.LoginRefusedAt), ("TRD", trading?.LoginRefusedAt)],
+            trading is not null, guardEnabled, tradingHost),
     };
 
     private async Task<string> EventsAsync(JsonElement r, CancellationToken ct)
