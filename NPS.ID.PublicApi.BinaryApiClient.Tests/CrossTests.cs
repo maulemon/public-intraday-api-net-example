@@ -137,11 +137,16 @@ public class CrossTests
     [Fact] public void Test_host_is_refused_even_when_RequireTestHost_is_false() =>
         Assert.Equal("test-host", GuardRules.Evaluate(Request(), Settings(), Context("ws://127.0.0.1:5099/trd/{0}", ours: true), false, false).Rule);
 
-    [Fact] public void Target_portfolio_outside_the_list_is_refused_but_unknown_is_not()
+    [Fact] public void Target_portfolio_outside_the_list_or_unknown_is_refused_also_with_force()
     {
         Assert.Equal("portfolio", GuardRules.Evaluate(Request(targetPortfolio: "OTHER"), Settings(), Context(), false, false).Rule);
-        Assert.Equal("ok", GuardRules.Evaluate(Request(targetPortfolio: null), Settings(), Context(), false, false).Rule);
+        Assert.Equal("ok", GuardRules.Evaluate(Request(targetPortfolio: "PF-TEST"), Settings(), Context(), false, false).Rule);
+        Assert.Equal("portfolio", GuardRules.Evaluate(Request(targetPortfolio: null), Settings(), Context(), false, false).Rule);
+        Assert.Equal("portfolio", GuardRules.Evaluate(Request(targetPortfolio: null), Settings(allowForce: true), Context(), true, false).Rule);
     }
+
+    [Fact] public void Our_own_target_with_unknown_portfolio_is_not_refused_by_the_portfolio_rule() =>
+        Assert.Equal("ok", GuardRules.Evaluate(Request(targetPortfolio: null), Settings(), Context(ours: true), false, false).Rule);
 
     [Fact] public void Other_rules_still_apply_and_force_needs_AllowForce()
     {

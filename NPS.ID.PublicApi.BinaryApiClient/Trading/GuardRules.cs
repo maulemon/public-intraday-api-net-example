@@ -54,7 +54,7 @@ public static class GuardRules
 
     /// <summary>
     /// <c>cross</c> (R5, P2, P4): <c>tripped</c> and the test host (even when RequireTestHost is off) always; a target that is not ours
-    /// (<c>c.Ours</c> false) needs AllowForeign and a listed portfolio (<see cref="GuardRequest.TargetPortfolio"/>, if known). Then the
+    /// (<c>c.Ours</c> false) needs AllowForeign and a known, listed portfolio (<see cref="GuardRequest.TargetPortfolio"/>; unknown is refused, also with force). Then the
     /// normal rules except <c>tif</c>, <c>expire</c>, <c>distance</c> and <c>self-cross</c>; with <paramref name="force"/> (AllowForce) the first refusal is only reported as <c>Bypassed</c>.
     /// </summary>
     private static GuardVerdict EvaluateCross(GuardRequest r, TradingGuardSettings s, GuardContext c, bool force)
@@ -65,7 +65,10 @@ public static class GuardRules
         if (!c.Ours)
         {
             if (!s.AllowForeign) return new("foreign-not-allowed", "Trading:Guard:AllowForeign is false");
-            if (r.TargetPortfolio is { } tp && !s.Portfolios.Contains(tp, StringComparer.Ordinal))
+            // F1/QM3: an unknown portfolio (local-view-only target) is refused, and force does not bypass it.
+            if (r.TargetPortfolio is not { } tp)
+                return new("portfolio", "cross target portfolio unknown (not in the order cache): subscribe oersub, or the order is not the company's");
+            if (!s.Portfolios.Contains(tp, StringComparer.Ordinal))
                 return new("portfolio", "the target's portfolio is not in Portfolios");
         }
         if (force && !s.AllowForce) return new("force-not-allowed", "Trading:Guard:AllowForce is false");
