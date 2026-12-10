@@ -8,7 +8,7 @@ using NPS.ID.PublicApi.BinaryApiClient.Cli;
 namespace NPS.ID.PublicApi.BinaryApiClient.Recording;
 
 /// <summary>One recorded event. <see cref="Json"/> is the complete NDJSON line (as kept in memory).</summary>
-public sealed record RecordedEvent(long Seq, string Conn, string Dir, string Type, string? RequestId, string Json);
+public sealed record RecordedEvent(long Seq, string Conn, string Dir, string Type, string? RequestId, string Json, string? Ts = null);
 
 /// <summary>Transport-level facts about one frame.</summary>
 /// <param name="Raw">Exact bytes as sent / received (after permessage-deflate decompression).</param>
@@ -142,7 +142,7 @@ public sealed class FrameRecorder : IAsyncDisposable
         }
 
         var includeRaw = IncludeRaw && raw is not null;
-        var compactOnDisk = _settings.CompactDeltas && dir == "in" && includeRaw && IsDelta(frame);
+        var compactOnDisk = _settings.CompactDeltas && includeRaw && CompactRule.Applies(conn, dir, frame);
 
         void Body(Utf8JsonWriter w, bool withFrame)
         {
@@ -168,8 +168,12 @@ public sealed class FrameRecorder : IAsyncDisposable
         var evt = Append(conn, dir, type, requestId, w => Body(w, true),
             compactOnDisk ? w => Body(w, false) : null);
 
-        if (dir == "out")
-            CommandCapture.Current?.AddSent(new SentFrame(evt.Seq, conn, type, requestId));
+        if (dir == "out" && CommandCapture.Current is { } capture)
+        {
+            var ids = type == "trading_request" ? Control.TradingIds.Extract(frameJson) : Control.TradingIds.None;
+            capture.AddSent(new SentFrame(evt.Seq, conn, type, requestId,
+                ids.ClientOrderIds.Count > 0 ? ids.ClientOrderIds : null, ids.OrderIds.Count > 0 ? ids.OrderIds : null, evt.Ts));
+        }
 
         return evt;
     }
@@ -192,7 +196,7 @@ public sealed class FrameRecorder : IAsyncDisposable
             w.WriteRawValue(payloadJson, skipInputValidation: true);
         });
         if (dir == "out")
-            CommandCapture.Current?.AddSent(new SentFrame(evt.Seq, conn, type, null));
+            CommandCapture.Current?.AddSent(new SentFrame(evt.Seq, conn, type, null, SentAt: evt.Ts));
         return evt;
     }
 
@@ -241,7 +245,7 @@ public sealed class FrameRecorder : IAsyncDisposable
         {
             var seq = ++_seq;
             var ts = DateTime.UtcNow.ToString("O");
-            var evt = new RecordedEvent(seq, conn, dir, type, requestId, BuildLine(seq, ts, conn, dir, type, requestId, body));
+            var evt = new RecordedEvent(seq, conn, dir, type, requestId, BuildLine(seq, ts, conn, dir, type, requestId, body), ts);
             var diskLine = diskBody is null ? evt.Json : BuildLine(seq, ts, conn, dir, type, requestId, diskBody);
 
             _recent.Enqueue(evt);
@@ -483,16 +487,6 @@ public sealed class FrameRecorder : IAsyncDisposable
     {
         var oneof = frame.Descriptor.Oneofs.FirstOrDefault(o => o.Name == "payload");
         return oneof?.Accessor.GetCaseFieldDescriptor(frame)?.Name ?? "unknown";
-    }
-
-    /// <summary>True when the frame's payload has <c>is_snapshot</c> and it is false.</summary>
-    private static bool IsDelta(IMessage frame)
-    {
-        var oneof = frame.Descriptor.Oneofs.FirstOrDefault(o => o.Name == "payload");
-        var field = oneof?.Accessor.GetCaseFieldDescriptor(frame);
-        if (field?.Accessor.GetValue(frame) is not IMessage payload) return false;
-        var snapshot = payload.Descriptor.FindFieldByName("is_snapshot");
-        return snapshot is not null && !(bool)snapshot.Accessor.GetValue(payload);
     }
 
     private static string? RequestId(IMessage frame)

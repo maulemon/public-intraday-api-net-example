@@ -300,12 +300,15 @@ public sealed class ControlServer(
         var types = Set(Str(r, "type"));
         var dir = Str(r, "dir")?.ToLowerInvariant();
         var requestId = Str(r, "requestId");
+        var clientOrderId = Str(r, "clientOrderId");
+        var orderId = TradingIds.ParseOrderId(Str(r, "orderId"));
 
         bool Filter(RecordedEvent e) =>
             (conns is null || conns.Contains(e.Conn) || e.Conn == FrameRecorder.AllConnections) &&
             (types is null ? e.Type != "heartbeat" : types.Contains(e.Type)) &&
             (dir is null || e.Dir == dir) &&
-            (requestId is null || e.RequestId == requestId);
+            (requestId is null || e.RequestId == requestId) &&
+            TradingIds.Matches(e.Conn, e.Json, clientOrderId, orderId);
 
         IReadOnlyList<RecordedEvent> events = [];
         long cursor;
@@ -318,6 +321,7 @@ public sealed class ControlServer(
         {
             var before = source == "disk" ? recorder.LastSeq + 1 : oldest;
             var keys = conns?.Select(c => c.ToLowerInvariant()).ToList();
+            if (keys is null && (clientOrderId is not null || orderId is not null)) keys = ["trd"]; // only TRD can match an id filter
             events = recorder.ScanDisk(after, before, keys, Filter).Take(limit).ToList();
             cursor = events.Count == limit ? events[^1].Seq : before - 1;
             used = "disk";
@@ -581,10 +585,10 @@ public sealed class ControlServer(
                   Status codes: 200 ok, 400 bad request / command failed, 404 unknown / not found, 500 error.
 
         exec line=<console command>  Runs exactly what you would type in the console. Response:
-                                     {ok, error, cursor, sent:[{seq,conn,type,requestId}], output:[lines], quit}
+                                     {ok, error, cursor, sent:[{seq,conn,type,requestId[,clientOrderIds,orderIds,sentAt]}], output:[lines], quit}
                                      Server responses arrive asynchronously: use 'events after=<cursor>' or requestId=<id>.
         events                       Recorded events (seq {{recorder.OldestSeqInMemory}}..{{recorder.LastSeq}} in memory).
-                                     after=<seq> conn=PMD,TRD type=<t,...> dir=in|out|ctl requestId=<id>
+                                     after=<seq> conn=PMD,TRD type=<t,...> dir=in|out|ctl requestId=<id> clientOrderId=<v> orderId=<n>
                                      limit=<1..{{MaxLimit}}, default 100> wait=<seconds 0..{{MaxWait.TotalSeconds}}; waits for a match>
                                      Heartbeats excluded unless type=heartbeat. Response {cursor, oldestSeqInMemory, count, events}
                                      — pass cursor back as 'after'.

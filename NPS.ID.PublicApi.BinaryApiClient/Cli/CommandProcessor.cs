@@ -126,6 +126,7 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
                 var entry = Orders.BuildOrderEntry(overrides, out var clientOrderId, force);
                 CommandCapture.Current?.AddLine($"[CROSS] order {target.OrderId} ({(target.FromCache ? "order cache" : $"local view area {target.Area}")}) {target.Side} {target.Quantity} @ {target.Price} -> {entry.Orders[0].Side} {entry.Orders[0].Quantity} {entry.Orders[0].TimeInForce}");
                 await GuardAndSendEntryAsync(entry, clientOrderId, force, ct, check: () => Guard?.CheckCross(entry, target, force), cross: true);
+                CommandCapture.Current?.AddTargetOrderId(target.OrderId);
                 break;
             }
             case "modify":

@@ -29,7 +29,7 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Control;
 /// <c>assert check &lt;area.kind&gt; &lt;op&gt; N</c> (count in the current wsSession),
 /// <c>assert events &lt;filter&gt; &lt;op&gt; N</c> (events since the scenario start, in memory),
 /// <c>assert connected &lt;conn&gt;</c>. Operators: == != &lt; &lt;= &gt; &gt;=.
-/// Filters use the <c>events</c> keys: type, conn, dir, requestId.
+/// Filters use the <c>events</c> keys: type, conn, dir, requestId, clientOrderId, orderId (<c>clientOrderId=""</c> is the empty id).
 /// </summary>
 public sealed partial class ScenarioRunner(CommandProcessor processor, FrameRecorder recorder, Connections connections)
 {
@@ -229,11 +229,7 @@ public sealed partial class ScenarioRunner(CommandProcessor processor, FrameReco
         return i < 0 ? (text.ToLowerInvariant(), "") : (text[..i].ToLowerInvariant(), text[(i + 1)..].Trim());
     }
 
-    private static Dictionary<string, string> KeyValues(string text) =>
-        text.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-            .Select(kv => kv.Split('=', 2))
-            .Select(p => p.Length == 2 ? (p[0], p[1]) : throw new ArgumentException($"Expected key=value, got '{p[0]}'."))
-            .ToDictionary(p => p.Item1, p => p.Item2, StringComparer.OrdinalIgnoreCase);
+    private static Dictionary<string, string> KeyValues(string text) => FilterArgs.Parse(text);
 
     private static Func<RecordedEvent, bool> Filter(IReadOnlyDictionary<string, string> kv)
     {
@@ -244,10 +240,13 @@ public sealed partial class ScenarioRunner(CommandProcessor processor, FrameReco
         var conns = Set("conn");
         var dir = kv.GetValueOrDefault("dir");
         var requestId = kv.GetValueOrDefault("requestId");
+        var clientOrderId = kv.GetValueOrDefault("clientOrderId");
+        var orderId = TradingIds.ParseOrderId(kv.GetValueOrDefault("orderId"));
         return e => (types is null ? e.Type != "heartbeat" : types.Contains(e.Type)) &&
                     (conns is null || conns.Contains(e.Conn)) &&
                     (dir is null || e.Dir == dir) &&
-                    (requestId is null || e.RequestId == requestId);
+                    (requestId is null || e.RequestId == requestId) &&
+                    TradingIds.Matches(e.Conn, e.Json, clientOrderId, orderId);
     }
 
     private static bool Compare(long actual, string op, long expected) => op switch
