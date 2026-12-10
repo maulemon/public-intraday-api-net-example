@@ -106,6 +106,7 @@ public static class GuardRules
             return No("distance", "side not set");
         }
 
+        // Sees only orders already active or pending, not other orders of the same batch.
         foreach (var own in c.OwnOppositePrices)
             if (r.Side == OrderSide.Buy ? r.Price >= own : r.Price <= own)
                 return No("self-cross", $"would cross our own {(r.Side == OrderSide.Buy ? "sell" : "buy")} order at {own}");

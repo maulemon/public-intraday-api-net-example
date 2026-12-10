@@ -100,16 +100,20 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
             {
                 var (force, rest) = TakeForce(args);
                 var entry = Orders.BuildOrderEntry(CommandLine.ParseOverrides(rest), out var clientOrderId, force);
-                Guard?.CheckEntry(entry, force); // R-42: throws when refused
-                string? requestId = null;
-                // Registered before the frame goes out (the ack may follow at once). Undone only when the send returns
-                // false (not connected, nothing written); an exception may come after the write, so the entry stays pending.
-                var sent = await Trd.SendOrderEntryAsync(entry, clientOrderId, ct, id =>
+                await GuardAndSendEntryAsync(entry, clientOrderId, force, ct);
+                break;
+            }
+            case "batch":
+            {
+                var (force, rest) = TakeForce(args);
+                var spec = BatchBuilder.Parse(rest);
+                var entry = Orders.BuildBatch(spec, out var clientOrderIds, force);
+                for (var i = 0; i < entry.Orders.Count; i++)
                 {
-                    requestId = id;
-                    Guard?.EntrySending(entry, clientOrderId, id);
-                });
-                if (!sent && requestId is not null) Guard?.EntryNotSent(requestId);
+                    var o = entry.Orders[i];
+                    CommandCapture.Current?.AddLine($"[BATCH] #{i} client_order_id=[{clientOrderIds[i]}]{(spec.Generated ? (spec.Orders[i].Invalid ? " invalid" : " valid") : "")} side={o.Side} price={o.UnitPrice} qty={o.Quantity}");
+                }
+                await GuardAndSendEntryAsync(entry, clientOrderIds[^1], force, ct, batch: true);
                 break;
             }
             case "modify":
@@ -344,6 +348,20 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
             default:
                 throw new CommandException(usage);
         }
+    }
+
+    private async Task GuardAndSendEntryAsync(NPS.Intraday.Edge.Trading.V2.OrderEntry entry, string lastClientOrderId, bool force, CancellationToken ct, bool batch = false)
+    {
+        Guard?.CheckEntry(entry, force); // R-42: throws when refused
+        string? requestId = null;
+        // Registered before the frame goes out (the ack may follow at once). Undone only when the send returns
+        // false (not connected, nothing written); an exception may come after the write, so the entry stays pending.
+        var sent = await Trd.SendOrderEntryAsync(entry, lastClientOrderId, ct, id =>
+        {
+            requestId = id;
+            Guard?.EntrySending(entry, id);
+        }, batch);
+        if (!sent && requestId is not null) Guard?.EntryNotSent(requestId);
     }
 
     private OrderGuard? Guard => connections.Guard;

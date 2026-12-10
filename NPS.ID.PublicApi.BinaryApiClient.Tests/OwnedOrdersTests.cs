@@ -45,8 +45,8 @@ public class OwnedOrdersTests
     public void RemovedPendingNeverMatches()
     {
         var o = One("r1", "c1");
-        Assert.True(o.Remove("r1"));
-        Assert.False(o.Remove("r1"));
+        Assert.Equal(1, o.Remove("r1"));
+        Assert.Equal(0, o.Remove("r1"));
         o.OnAck("r1", Ack(OrderAckState.Pending, 55));
         Assert.False(o.IsOurs(Report(55)));
         Assert.False(o.IsOurs(Report(56, "c1")));
@@ -147,5 +147,86 @@ public class OwnedOrdersTests
         o.OnAck("r1", new TradingAckPayload { Acks = { new OrderAck { State = OrderAckState.Rejected }, new OrderAck { State = OrderAckState.Pending, OrderId = 8 } } });
         Assert.Equal(1, o.PendingCount);
         Assert.True(o.IsOurs(Report(8)));
+    }
+
+    private static OwnedOrders Batch(string requestId, params string[] clientIds)
+    {
+        var o = new OwnedOrders();
+        o.Add(requestId, MarketType.Local, clientIds.Select(c => ("PF", c)).ToList(), DateTime.UtcNow);
+        return o;
+    }
+
+    [Fact]
+    public void TwoPendingAcksInOneRequestAreBothOwned()
+    {
+        var o = Batch("r1", "a", "b");
+        o.OnAck("r1", new TradingAckPayload { Acks = { new OrderAck { ClientOrderId = "b", State = OrderAckState.Pending, OrderId = 2 }, new OrderAck { ClientOrderId = "a", State = OrderAckState.Pending, OrderId = 1 } } });
+        Assert.True(o.IsOurs(Report(1)));
+        Assert.True(o.IsOurs(Report(2)));
+        var slots = o.PendingSnapshot().OrderBy(p => p.Index).ToList();
+        Assert.Equal([1L, 2L], slots.Select(p => p.OrderId!.Value));   // matched by client id, not by position
+    }
+
+    [Fact]
+    public void OneRejectedOnePendingClearsOnlyTheRejectedSlot()
+    {
+        var o = Batch("r1", "", "");   // empty client ids: matched by position (counts equal)
+        o.OnAck("r1", new TradingAckPayload { Acks = { new OrderAck { State = OrderAckState.Rejected }, new OrderAck { State = OrderAckState.Pending, OrderId = 9 } } });
+        var left = o.PendingSnapshot().Single();
+        Assert.Equal(1, left.Index);
+        Assert.Equal(9, left.OrderId);
+        Assert.True(o.IsOurs(Report(9)));
+        Assert.Equal(1, o.Remove("r1"));
+    }
+
+    [Fact]
+    public void ThreeOrderBatchWithoutAcksAndDuplicateIdsCleansUpAsNoAck()
+    {
+        var o = Batch("r1", "dup", "dup", "");
+        var plan = o.CleanupPlan([]);
+        Assert.Equal(3, plan.Count);
+        Assert.All(plan, x => Assert.Equal(OwnedOrders.CleanupKind.NoAck, x.Kind));
+        Assert.Equal(["r1", "r1#1", "r1#2"], plan.Select(x => x.Entry.Key).OrderBy(k => k));
+    }
+
+    [Fact]
+    public void ThreeOrderBatchWithoutAcksUniqueIdsCleansUpByClientId()
+    {
+        var plan = Batch("r1", "a", "b", "c").CleanupPlan([]);
+        Assert.All(plan, x => Assert.Equal(OwnedOrders.CleanupKind.ByClientId, x.Kind));
+    }
+
+    [Fact]
+    public void RemoveForgetsAllOrdersOfARequest()
+    {
+        var o = Batch("r1", "a", "b", "c");
+        Assert.Equal(3, o.Remove("r1"));
+        Assert.Equal(0, o.PendingCount);
+        Assert.False(o.IsOurs(Report(5, "a")));
+    }
+
+    [Fact]
+    public void OutOfOrderAcksWithoutClientIdsOwnTheirOrderIdsByPosition()
+    {
+        var o = Batch("r1", "", "", "");
+        o.OnAck("r1", new TradingAckPayload { Acks = {
+            new OrderAck { State = OrderAckState.Pending, OrderId = 30 },
+            new OrderAck { State = OrderAckState.Rejected },
+            new OrderAck { State = OrderAckState.Pending, OrderId = 10 } } });
+        Assert.True(o.IsOurs(Report(30)));
+        Assert.True(o.IsOurs(Report(10)));
+        Assert.False(o.IsOurs(Report(20)));          // the rejected slot's neighbour id is not ours
+        Assert.False(o.IsOurs(Report(31, "")));      // nothing foreign with an empty client id
+        Assert.Equal([0, 2], o.PendingSnapshot().OrderBy(p => p.Index).Select(p => p.Index));
+    }
+
+    [Fact]
+    public void AckCountDifferentFromOrderCountStillOwnsOrderIdsButClearsNothing()
+    {
+        var o = Batch("r1", "", "");
+        o.OnAck("r1", new TradingAckPayload { Acks = { new OrderAck { State = OrderAckState.Rejected }, new OrderAck { State = OrderAckState.Pending, OrderId = 5 }, new OrderAck { State = OrderAckState.Pending, OrderId = 6 } } });
+        Assert.True(o.IsOurs(Report(5)));
+        Assert.True(o.IsOurs(Report(6)));
+        Assert.Equal(2, o.PendingCount);
     }
 }

@@ -26,16 +26,17 @@ public static class ConsoleIO
     /// Writes one or more lines to the console, preserving the current
     /// input prompt.  Thread-safe — can be called from any async context.
     /// </summary>
-    public static void Write(string text) => WriteCore(text, error: false);
+    /// <param name="capture">False keeps the line out of a command reply (<see cref="CommandCapture"/>); console and log still get it.</param>
+    public static void Write(string text, bool capture = true) => WriteCore(text, error: false, capture);
 
     /// <summary>Same as <see cref="Write"/> but rendered in red.</summary>
-    public static void WriteError(string text) => WriteCore(text, error: true);
+    public static void WriteError(string text) => WriteCore(text, error: true, capture: true);
 
-    private static void WriteCore(string text, bool error)
+    private static void WriteCore(string text, bool error, bool capture)
     {
         if (string.IsNullOrEmpty(text)) return;
 
-        CommandCapture.Current?.AddLine(text);
+        if (capture) CommandCapture.Current?.AddLine(text);
         Tee?.Invoke(error ? $"[ERR] {text}" : text);
 
         lock (Lock)

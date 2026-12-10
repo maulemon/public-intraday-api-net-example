@@ -63,6 +63,43 @@ public sealed class OrderBuilder(ContractCache contracts, ConfigurationCache con
         return new OrderEntry { MarketType = market, RejectPartially = false, Orders = { order } };
     }
 
+    /// <summary>
+    /// Builds one <see cref="OrderEntry"/> with every order of <paramref name="spec"/>, each through <see cref="BuildOrderEntry"/>.
+    /// Orders without <c>contract=</c> share the contract/portfolio/area/market resolved once per distinct (portfolio, area, market) override. One market type only.
+    /// <see cref="OrderEntry.RejectPartially"/> is set only when typed. <paramref name="clientOrderIds"/> is in order.
+    /// </summary>
+    public OrderEntry BuildBatch(BatchSpec spec, out List<string> clientOrderIds, bool force = false)
+    {
+        var shared = new Dictionary<(string?, string?, string?), (long ContractId, string PortfolioId, int AreaId, MarketType Market)>();
+        var entry = new OrderEntry();
+        clientOrderIds = [];
+        MarketType? market = null;
+        foreach (var bo in spec.Orders)
+        {
+            var o = bo.Overrides;
+            if (!o.ContainsKey("contract"))
+            {
+                var key = (o.GetValueOrDefault("portfolio"), o.GetValueOrDefault("area"), o.GetValueOrDefault("market"));
+                if (!shared.TryGetValue(key, out var r)) shared[key] = r = ResolveContractPortfolioArea(o);
+                var (c, p, a, m) = r;
+                o = new Dictionary<string, string>(o, StringComparer.OrdinalIgnoreCase);
+                o["contract"] = c.ToString();
+                o.TryAdd("portfolio", p);
+                o.TryAdd("area", a.ToString());
+                o.TryAdd("market", m.ToString());
+            }
+            var one = BuildOrderEntry(o, out var cid, force);
+            if (market is { } mk && mk != one.MarketType)
+                throw new CommandException($"batch: mixed market types ({mk} and {one.MarketType}); one entry has one market.");
+            market = one.MarketType;
+            entry.Orders.Add(one.Orders[0]);
+            clientOrderIds.Add(cid);
+        }
+        entry.MarketType = market!.Value;
+        if (spec.RejectPartially is { } rp) entry.RejectPartially = rp;
+        return entry;
+    }
+
     /// <summary>An entry that is missing almost every required field — demonstrates TradingAck validation errors.</summary>
     public OrderEntry BuildInvalidOrderEntry(out string clientOrderId)
     {

@@ -10,55 +10,94 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Trading;
 /// </summary>
 public sealed class OwnedOrders
 {
-    /// <summary>An entry sent and not yet seen as an execution report. <c>OrderId</c> is set once its PENDING ack arrived.</summary>
-    public sealed record Pending(string RequestId, MarketType Market, string Portfolio, string ClientOrderId, DateTime SentAt, long? OrderId);
+    /// <summary>
+    /// One order of a sent entry (slot <c>Index</c> of its request), not yet seen as an execution report.
+    /// <c>OrderId</c> is set once its PENDING ack arrived.
+    /// </summary>
+    public sealed record Pending(string RequestId, int Index, MarketType Market, string Portfolio, string ClientOrderId, DateTime SentAt, long? OrderId)
+    {
+        /// <summary>Request id for the first order, <c>requestId#index</c> for the others (labels, plan keys).</summary>
+        public string Key => Index == 0 ? RequestId : $"{RequestId}#{Index}";
+    }
 
     private readonly Lock _lock = new();
     private readonly HashSet<(MarketType, long)> _orderIds = [];
     private readonly Dictionary<string, int> _clientIdUses = new();
-    private readonly Dictionary<string, Pending> _pending = new();
+    private readonly Dictionary<(string, int), Pending> _pending = new();
 
-    /// <summary>Records a sent entry (before its ack).</summary>
-    public void Add(string requestId, MarketType market, string portfolio, string clientOrderId, DateTime sentAt)
+    /// <summary>Records a sent one-order entry (before its ack).</summary>
+    public void Add(string requestId, MarketType market, string portfolio, string clientOrderId, DateTime sentAt) =>
+        Add(requestId, market, [(portfolio, clientOrderId)], sentAt);
+
+    /// <summary>Records a sent entry: one slot per order (portfolio, client order id), in order.</summary>
+    public void Add(string requestId, MarketType market, IReadOnlyList<(string Portfolio, string ClientOrderId)> orders, DateTime sentAt)
+    {
+        lock (_lock)
+            for (var i = 0; i < orders.Count; i++)
+            {
+                _clientIdUses[orders[i].ClientOrderId] = _clientIdUses.GetValueOrDefault(orders[i].ClientOrderId) + 1;
+                _pending[(requestId, i)] = new Pending(requestId, i, market, orders[i].Portfolio, orders[i].ClientOrderId, sentAt, null);
+            }
+    }
+
+    /// <summary>Forgets every order of a request whose send failed. Returns how many there were (0 = not registered).</summary>
+    public int Remove(string requestId)
     {
         lock (_lock)
         {
-            _clientIdUses[clientOrderId] = _clientIdUses.GetValueOrDefault(clientOrderId) + 1;
-            _pending[requestId] = new Pending(requestId, market, portfolio, clientOrderId, sentAt, null);
+            var slots = _pending.Values.Where(p => p.RequestId == requestId).ToList();
+            foreach (var p in slots)
+            {
+                Drop(p);
+                if (p.OrderId is { } id) _orderIds.Remove((p.Market, id));
+            }
+            return slots.Count;
         }
     }
 
-    /// <summary>Forgets a request whose send failed. False when it was not registered.</summary>
-    public bool Remove(string requestId)
+    private void Drop(Pending p)
     {
-        lock (_lock)
-        {
-            if (!_pending.Remove(requestId, out var p)) return false;
-            if (_clientIdUses.GetValueOrDefault(p.ClientOrderId) <= 1) _clientIdUses.Remove(p.ClientOrderId);
-            else _clientIdUses[p.ClientOrderId]--;
-            if (p.OrderId is { } id) _orderIds.Remove((p.Market, id));
-            return true;
-        }
+        _pending.Remove((p.RequestId, p.Index));
+        if (_clientIdUses.GetValueOrDefault(p.ClientOrderId) <= 1) _clientIdUses.Remove(p.ClientOrderId);
+        else _clientIdUses[p.ClientOrderId]--;
     }
 
-    /// <summary>Applies the ack of <paramref name="requestId"/>: PENDING with order id makes it ours, REJECTED or request errors clear it.</summary>
+    /// <summary>
+    /// Applies the ack of <paramref name="requestId"/> per order. An ack belongs to the slot with its client order id when that id is
+    /// non-empty and unique within the request; otherwise to the slot at its position in <c>acks</c> when the counts are equal
+    /// (the proto does not promise this order; the fake keeps it); otherwise a PENDING ack takes the first slot without an order id
+    /// and a REJECTED one clears nothing. PENDING with an order id makes that order ours whatever the slot. Request errors clear all slots.
+    /// </summary>
     public void OnAck(string? requestId, TradingAckPayload ack)
     {
         if (requestId is null) return;
         lock (_lock)
         {
-            if (!_pending.TryGetValue(requestId, out var p)) return;
-            if (ack.RequestErrors.Count > 0 || (ack.Acks.Count > 0 && ack.Acks.All(a => a.State == OrderAckState.Rejected)))
+            var slots = _pending.Values.Where(p => p.RequestId == requestId).OrderBy(p => p.Index).ToList();
+            if (slots.Count == 0) return;
+            if (ack.RequestErrors.Count > 0)
             {
-                _pending.Remove(requestId);
+                foreach (var p in slots) Drop(p);
                 return;
             }
-            foreach (var a in ack.Acks)
+            var claimed = new HashSet<int>();
+            for (var i = 0; i < ack.Acks.Count; i++)
             {
+                var a = ack.Acks[i];
+                var byClient = a.HasClientOrderId && a.ClientOrderId.Length > 0 ? slots.Where(p => p.ClientOrderId == a.ClientOrderId).ToList() : [];
+                var slot = byClient.Count == 1 ? byClient[0]
+                    : ack.Acks.Count == slots.Count ? slots[i]
+                    : a.State == OrderAckState.Pending ? slots.FirstOrDefault(p => p.OrderId is null && !claimed.Contains(p.Index)) : null;
+                if (slot is not null) claimed.Add(slot.Index);
+                if (a.State == OrderAckState.Rejected)
+                {
+                    if (slot is not null && _pending.ContainsKey((slot.RequestId, slot.Index))) Drop(slot);
+                    continue;
+                }
                 if (a.State != OrderAckState.Pending || !a.HasOrderId) continue;
-                _orderIds.Add((p.Market, a.OrderId));
-                _pending[requestId] = p with { OrderId = a.OrderId };
-                return;
+                _orderIds.Add((slots[0].Market, a.OrderId));
+                if (slot is not null && _pending.ContainsKey((slot.RequestId, slot.Index)))
+                    _pending[(slot.RequestId, slot.Index)] = slot with { OrderId = a.OrderId };
             }
         }
     }
@@ -92,7 +131,7 @@ public sealed class OwnedOrders
             var unique = UniqueClientId(r.ClientOrderId);
             foreach (var p in _pending.Values.ToList())
                 if (p.OrderId == r.OrderId || p.OrderId == r.OriginalOrderId || (p.OrderId is null && unique && p.ClientOrderId == r.ClientOrderId))
-                    _pending.Remove(p.RequestId);
+                    Drop(p);
         }
     }
 

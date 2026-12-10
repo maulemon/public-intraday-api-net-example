@@ -72,7 +72,7 @@ public class TradingOptionalTests
 
     public static TheoryData<string, string[]> TradingLines => new()
     {
-        { "order", [] }, { "modify", ["last"] }, { "deac", ["last"] }, { "badorder", [] }, { "badmodify", [] },
+        { "order", [] }, { "batch", ["n=3"] }, { "modify", ["last"] }, { "deac", ["last"] }, { "badorder", [] }, { "badmodify", [] },
         { "oersub", [] }, { "oerunsub", [] }, { "ptsub", [] }, { "ptunsub", [] },
         { "cfgsub", [] }, { "cfgunsub", [] }, { "tlsub", [] }, { "tlunsub", [] },
         { "trading", ["cleanup"] }, { "trading", ["trip"] },

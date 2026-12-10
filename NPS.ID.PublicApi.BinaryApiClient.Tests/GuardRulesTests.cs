@@ -136,6 +136,17 @@ public class GuardRulesTests
 
     [Fact] public void Limit_active() => Assert.Equal("limit-active", Rule(Buy(), Context() with { ActiveOrders = 3 }));
 
+    // OrderGuard.CheckEntry evaluates order i of a batch with ActiveOrders/Entries = current + i; the 4th order of a batch hits max 3 / 3.
+    [Theory]
+    [InlineData(0, 3, "ok")] [InlineData(0, 4, "limit-active")] [InlineData(2, 1, "ok")] [InlineData(2, 2, "limit-active")]
+    public void Batch_limit_active_counts_every_order(int active, int batchSize, string last) =>
+        Assert.Equal(last, Rule(Buy(), Context() with { ActiveOrders = active + batchSize - 1 }, Settings(s => s.MaxActiveOrders = 3)));
+
+    [Theory]
+    [InlineData(18, 2, "ok")] [InlineData(18, 3, "limit-entries")] [InlineData(0, 21, "limit-entries")]
+    public void Batch_limit_entries_counts_every_order(int entries, int batchSize, string last) =>
+        Assert.Equal(last, Rule(Buy(), Context() with { Entries = entries + batchSize - 1 }, Settings(s => { s.MaxEntriesPerRun = 20; s.MaxActiveOrders = 100; })));
+
     [Fact] public void Limit_entries() => Assert.Equal("limit-entries", Rule(Buy(), Context() with { Entries = 20 }));
 
     [Fact] public void Limit_modifies() =>

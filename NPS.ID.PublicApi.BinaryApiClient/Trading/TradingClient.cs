@@ -1,4 +1,5 @@
 using Google.Protobuf;
+using NPS.ID.PublicApi.BinaryApiClient.Cli;
 using NPS.ID.PublicApi.BinaryApiClient.Connection;
 using NPS.ID.PublicApi.BinaryApiClient.Recording;
 using NPS.Intraday.Edge.Trading.V2;
@@ -214,21 +215,29 @@ public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClien
     // Trading requests
     // -------------------------------------------------------------------------
 
+    /// <param name="batch">A <c>batch</c> entry: the summary line only, per-order lines go to the console (capped), the reply lists the orders itself.</param>
     /// <param name="beforeSend">Called with the new request id just before the frame goes out (the guard registers the request there).</param>
-    public async Task<bool> SendOrderEntryAsync(OrderEntry entry, string clientOrderId, CancellationToken ct, Action<string>? beforeSend = null)
+    public async Task<bool> SendOrderEntryAsync(OrderEntry entry, string clientOrderId, CancellationToken ct, Action<string>? beforeSend = null, bool batch = false)
     {
-        var order = entry.Orders[0];
-        var description =
-            $"ENTRY market={entry.MarketType} portfolio={order.PortfolioId} area={order.DeliveryAreaId} " +
-            $"contract={string.Join(",", order.ContractIds)} side={order.Side} type={order.Type} qty={order.Quantity} " +
-            $"price={order.UnitPrice} tif={order.TimeInForce} state={order.State}" +
-            (order.HasExpireTimeMs ? $" expire={Format.Time(order.ExpireTimeMs)}" : "") +
-            $" client_order_id=[{clientOrderId}]";
+        var description = entry.Orders.Count == 1 && !batch
+            ? $"ENTRY market={entry.MarketType} {DescribeOrder(entry.Orders[0])}"
+            : $"ENTRY market={entry.MarketType} orders={entry.Orders.Count}" + (entry.HasRejectPartially ? $" reject_partially={entry.RejectPartially}" : "");
 
         if (await SendTradingRequestAsync(new TradingRequest { Entry = entry }, description, ct, beforeSend) is null) return false;
         Orders.LastEnteredClientOrderId = clientOrderId;
+        // Console and console.log only, capped at 20 lines; the command reply lists every order itself, the recording has the frame.
+        if (batch)
+            foreach (var line in BatchBuilder.ConsoleLines(entry.Orders.Select((o, i) => $"#{i} {DescribeOrder(o)}").ToList()))
+                ConsoleIO.Write($"[{LogPrefix}] [{"REQUEST",-11}]   {line}", capture: false);
         return true;
     }
+
+    private static string DescribeOrder(Order order) =>
+        $"portfolio={order.PortfolioId} area={order.DeliveryAreaId} " +
+        $"contract={string.Join(",", order.ContractIds)} side={order.Side} type={order.Type} qty={order.Quantity} " +
+        $"price={order.UnitPrice} tif={order.TimeInForce} state={order.State}" +
+        (order.HasExpireTimeMs ? $" expire={Format.Time(order.ExpireTimeMs)}" : "") +
+        $" client_order_id=[{order.ClientOrderId}]";
 
     public async Task<bool> SendModificationAsync(OrderModification modification, CancellationToken ct)
     {

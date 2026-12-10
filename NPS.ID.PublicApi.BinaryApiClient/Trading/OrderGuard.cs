@@ -48,7 +48,7 @@ public sealed class OrderGuard
     public bool Enabled => _settings.Enabled;
     public bool Tripped => _trippedReason is not null;
 
-    /// <summary>Order entries sent by this process (the scenario runner cleans up when a scenario sent one).</summary>
+    /// <summary>Orders sent by this process, every order of a batch counted (the scenario runner cleans up when a scenario sent one).</summary>
     public int Entries => Volatile.Read(ref _entries);
 
     /// <summary>For <c>status</c>.</summary>
@@ -75,10 +75,15 @@ public sealed class OrderGuard
     public void CheckEntry(OrderEntry entry, bool force = false)
     {
         if (!Enabled) { RecordForceOff("order", force); return; }
-        var o = entry.Orders.Count == 1 ? entry.Orders[0] : throw Refuse("order", "quantity", "exactly one order per entry");
-        var request = new GuardRequest("order", entry.MarketType, o.DeliveryAreaId, o.ContractIds.FirstOrDefault(), o.Side,
-            o.UnitPrice, o.Quantity, o.TimeInForce, o.HasExpireTimeMs ? o.ExpireTimeMs : null, o.PortfolioId);
-        Check(request, ours: true, force);
+        if (entry.Orders.Count == 0) throw Refuse("order", "quantity", "entry has no orders");
+        // Each order is checked as an `order`; the limits count the orders of the batch before it (extra), so one refusal refuses all.
+        for (var i = 0; i < entry.Orders.Count; i++)
+        {
+            var o = entry.Orders[i];
+            var request = new GuardRequest("order", entry.MarketType, o.DeliveryAreaId, o.ContractIds.FirstOrDefault(), o.Side,
+                o.UnitPrice, o.Quantity, o.TimeInForce, o.HasExpireTimeMs ? o.ExpireTimeMs : null, o.PortfolioId);
+            Check(request, ours: true, force, extra: i);
+        }
     }
 
     /// <summary>Checks a modify of a cached order (the new price/quantity); throws when refused. No-op when disabled.</summary>
@@ -109,11 +114,11 @@ public sealed class OrderGuard
         if (force) _recorder.RecordControl(FrameRecorder.AllConnections, "guard.order-forced", null, new { cmd, guard = "off" });
     }
 
-    private void Check(GuardRequest r, bool ours, bool force)
+    private void Check(GuardRequest r, bool ours, bool force, int extra = 0)
     {
         var (known, bid, ask) = _pmd.LocalView.Best(r.Area, ToPmd(r.Market), r.ContractId);
         var context = new GuardContext(_tradingHost, DateTimeOffset.UtcNow, _pmd.Contracts.Get(r.ContractId), known, bid, ask,
-            OwnOppositePrices(r), ActiveCount(), Entries, Volatile.Read(ref _modifies), Tripped, ours);
+            OwnOppositePrices(r), ActiveCount() + extra, Entries + extra, Volatile.Read(ref _modifies), Tripped, ours);
         var verdict = GuardRules.Evaluate(r, _settings, context, force);
         var data = EventData(r, context, verdict);
         if (verdict.Allowed && force)
@@ -167,18 +172,19 @@ public sealed class OrderGuard
     // -------------------------------------------------------------------------
 
     /// <summary>Called just before an order entry goes out: its request is ours from now on (an ack may arrive at once).</summary>
-    public void EntrySending(OrderEntry entry, string clientOrderId, string requestId)
+    public void EntrySending(OrderEntry entry, string requestId)
     {
         if (!Enabled) return;
-        Interlocked.Increment(ref _entries);
-        _owned.Add(requestId, entry.MarketType, entry.Orders[0].PortfolioId, clientOrderId, DateTime.UtcNow);
+        Interlocked.Add(ref _entries, entry.Orders.Count); // the entry limit counts orders
+        _owned.Add(requestId, entry.MarketType, entry.Orders.Select(o => (o.PortfolioId, o.ClientOrderId)).ToList(), DateTime.UtcNow);
     }
 
     /// <summary>The send did not happen (the send returned false): forget the request.</summary>
     public void EntryNotSent(string requestId)
     {
-        if (!Enabled || !_owned.Remove(requestId)) return;
-        Interlocked.Decrement(ref _entries);
+        if (!Enabled) return;
+        var n = _owned.Remove(requestId);
+        if (n > 0) Interlocked.Add(ref _entries, -n);
     }
 
     public void ModifySent()
@@ -288,7 +294,7 @@ public sealed class OrderGuard
             }
 
             var noAck = _owned.PendingSnapshot().Where(p => p.OrderId is null && !_owned.CanDeactivateByClientId(p))
-                .Select(p => new { reason = "no-ack", requestId = p.RequestId, clientOrderId = p.ClientOrderId }).ToList();
+                .Select(p => new { reason = "no-ack", requestId = p.RequestId, index = p.Index, clientOrderId = p.ClientOrderId }).ToList();
             var result = new { trigger, deactivated, stillActive, noAck };
             _recorder.RecordControl(FrameRecorder.AllConnections, "guard.cleanup", null, result);
             ConsoleIO.Write($"[GUARD] cleanup ({trigger}): deactivated [{string.Join(", ", deactivated)}], still active [{string.Join(", ", stillActive)}]");
@@ -302,7 +308,7 @@ public sealed class OrderGuard
 
     /// <summary>Order id once acked, else the unique client order id, else <c>no-ack:&lt;requestId&gt;</c> (never guessed).</summary>
     private string PendingLabel(OwnedOrders.Pending p) =>
-        p.OrderId?.ToString() ?? (_owned.CanDeactivateByClientId(p) ? p.ClientOrderId : $"no-ack:{p.RequestId}");
+        p.OrderId?.ToString() ?? (_owned.CanDeactivateByClientId(p) ? p.ClientOrderId : $"no-ack:{p.Key}");
 
     private static PmdMarketType ToPmd(MarketType m) => m switch
     {
