@@ -17,6 +17,8 @@ Reads plain, rotated and gzipped files. Standard library only.
 """
 import argparse
 import gzip
+import heapq
+import itertools
 import json
 import re
 import statistics
@@ -47,22 +49,42 @@ def session_files(session: Path):
     return sorted(p for p in session.iterdir() if FILE_RE.match(p.name))
 
 
+def _lines(path: Path, conn_filter):
+    """One file's events in file order; `raw` is dropped (no section reads it). Warns when a file is not seq-ordered."""
+    opener = (lambda p: gzip.open(p, "rt", encoding="utf-8")) if path.suffix == ".gz" \
+        else (lambda p: p.open(encoding="utf-8"))
+    last = -1
+    with opener(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            e = json.loads(line)
+            e.pop("raw", None)
+            if conn_filter and e["conn"] not in (conn_filter, "ALL"):
+                continue
+            if e["seq"] < last:
+                DISORDER.append((path.name, e["seq"]))
+            last = e["seq"]
+            yield e
+
+
+DISORDER = []  # (file, seq) where a file was not seq-ordered: the merge below would then be wrong
+
+
 def load(session: Path, conn_filter):
-    events = {}
+    """All events in seq order, one at a time: a k-way merge of the connection files. Markers and other `ALL`
+    events appear in every connection file with one seq; the duplicates are dropped."""
+    by_conn = defaultdict(list)
     for path in session_files(session):
-        opener = (lambda p: gzip.open(p, "rt", encoding="utf-8")) if path.suffix == ".gz" \
-            else (lambda p: p.open(encoding="utf-8"))
-        with opener(path) as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                e = json.loads(line)
-                if conn_filter and e["conn"] not in (conn_filter, "ALL"):
-                    continue
-                e["_t"] = parse_ts(e["ts"])
-                events[e["seq"]] = e  # markers appear in both files with one seq
-    return [events[k] for k in sorted(events)]
+        by_conn[FILE_RE.match(path.name).group(1)].append(path)
+    streams = [itertools.chain.from_iterable(_lines(p, conn_filter) for p in paths) for paths in by_conn.values()]
+    last = None
+    for e in heapq.merge(*streams, key=lambda e: e["seq"]):
+        if e["seq"] != last:
+            last = e["seq"]
+            yield e
+
 
 
 def camel_to_snake(name: str) -> str:
@@ -170,11 +192,10 @@ def describe_frame(e):
     return ""
 
 
-def section_timeline(events, limit):
+def section_timeline(events, limit, t0):
     out = ["## Connection & flow timeline", "",
            "Lifecycle events, scenario markers and flow-relevant frames. `t` is seconds since the first event.", "",
            "| seq | t (s) | conn | wsSession | dir | type | details |", "|---|---|---|---|---|---|---|"]
-    t0 = events[0]["_t"] if events else None
     rows = 0
     for e in events:
         is_ctl = e["dir"] == "ctl" and not e["type"].startswith(NOISY_CTL_PREFIXES)
@@ -192,77 +213,42 @@ def section_timeline(events, limit):
     return out + [""]
 
 
-def section_frame_stats(events):
-    stats = defaultdict(lambda: {"n": 0, "snap": 0, "streamed": 0, "bytes": [], "frag": 0, "unknown": 0})
-    for e in events:
-        if e["dir"] not in ("in", "out"):
-            continue
-        s = stats[(e["conn"], e["dir"], e["type"])]
-        s["n"] += 1
-        s["bytes"].append(e.get("bytes", 0))
-        p = payload(e)
-        if "isSnapshot" in p:
-            s["streamed"] += 1
-            s["snap"] += 1 if p["isSnapshot"] else 0
-        if e.get("fragments", 1) > 1:
-            s["frag"] += 1
-        if e.get("unknownFields"):
-            s["unknown"] += 1
-
+def section_frame_stats(acc):
     out = ["## Frame statistics", "",
            "| conn | dir | type | frames | snapshot | delta | bytes total | avg | max | multi-fragment | unknownFields |",
            "|---|---|---|---|---|---|---|---|---|---|---|"]
-    for (conn, d, t), s in sorted(stats.items()):
-        b = s["bytes"]
-        snap, delta = (f"{s['snap']:,}", f"{s['streamed'] - s['snap']:,}") if s["streamed"] else ("-", "-")
-        out.append(f"| {conn} | {d} | {t} | {s['n']:,} | {snap} | {delta} | {sum(b):,} "
-                   f"| {sum(b) / len(b):,.0f} | {max(b):,} | {s['frag']:,} | {s['unknown']:,} |")
+    for (conn, d, t), s in sorted(acc.fs.items()):
+        n, snap, streamed, total, big, frag, unknown = s
+        snap, delta = (f"{snap:,}", f"{streamed - snap:,}") if streamed else ("-", "-")
+        out.append(f"| {conn} | {d} | {t} | {n:,} | {snap} | {delta} | {total:,} "
+                   f"| {total / n:,.0f} | {big:,} | {frag:,} | {unknown:,} |")
     return out + [""]
 
 
-def section_subscriptions(events):
+def section_subscriptions(events, acc):
     out = ["## Subscription responses", "",
            "For every subscribe frame: time to the first matching frame and the snapshot burst that follows "
            "(consecutive snapshot frames before the first delta), per delivery area where the payload has one.", "",
            "| sub seq | conn | target | args | area | first frame after (ms) | snapshot frames | snapshot bytes "
            "| snapshot span (ms) | first delta after (ms) |", "|---|---|---|---|---|---|---|---|---|---|"]
-    subs = [e for e in events if e["dir"] == "out" and e["type"] == "subscribe"]
-    for i, sub in enumerate(subs):
-        target, args = target_of(sub)
-        # Frames answering this subscription: same connection and WebSocket session, until the next subscribe
-        # for the same target.
-        nxt = next((s["seq"] for s in subs[i + 1:] if s["conn"] == sub["conn"] and target_of(s)[0] == target), None)
-        if sub["conn"] == "STOMP":  # MESSAGE frames name their subscription id
-            answers = lambda e: e["dir"] == "in" and stomp_headers(e).get("subscription") == args.get("id")
-        else:
-            answers = lambda e: e["dir"] == "in" and e["type"] == target
-        frames = [e for e in events
-                  if answers(e) and e["conn"] == sub["conn"]
-                  and e.get("wsSession") == sub.get("wsSession") and e["seq"] > sub["seq"]
-                  and (nxt is None or e["seq"] < nxt)]
-        errors = [e for e in events if e["dir"] == "in" and e["type"] == "error" and e["conn"] == sub["conn"]
-                  and e["seq"] > sub["seq"] and (nxt is None or e["seq"] < nxt)
-                  and (e.get("requestId") is None or e.get("requestId") == sub.get("requestId"))][:1]
-        by_area = defaultdict(list)
-        for f in frames:  # STOMP: one area per destination, already in the target
-            by_area["-" if sub["conn"] == "STOMP" else payload(f).get("deliveryAreaId", "-")].append(f)
+    for sub in acc.subs:
+        s, target, args, nxt = sub["e"], sub["target"], sub["args"], sub["nxt"]
+        errors = [e for e in events if e["dir"] == "in" and e["type"] == "error" and e["conn"] == s["conn"]
+                  and e["seq"] > s["seq"] and (nxt is None or e["seq"] < nxt)
+                  and (e.get("requestId") is None or e.get("requestId") == s.get("requestId"))][:1]
+        by_area = sub["areas"]
         if not by_area:
             note = f"no frames; error: {describe_frame(errors[0])}" if errors else "no frames"
-            out.append(f"| {sub['seq']} | {sub['conn']} | {target} | `{json.dumps(args)}` | - | {note} | | | | |")
+            out.append(f"| {s['seq']} | {s['conn']} | {target} | `{json.dumps(args)}` | - | {note} | | | | |")
             continue
-        for area, fs in sorted(by_area.items(), key=lambda kv: str(kv[0])):
-            burst = []
-            for f in fs:
-                if not is_snapshot(f):
-                    break
-                burst.append(f)
-            first_delta = next((f for f in fs if not is_snapshot(f)), None)
-            ms = lambda e: (e["_t"] - sub["_t"]).total_seconds() * 1000
-            span = (burst[-1]["_t"] - burst[0]["_t"]).total_seconds() * 1000 if burst else None
-            out.append(f"| {sub['seq']} | {sub['conn']} | {target} | `{json.dumps(args)}` | {area} | {fmt_ms(ms(fs[0]))} "
-                       f"| {len(burst)} | {sum(f.get('bytes', 0) for f in burst):,} | {fmt_ms(span)} "
-                       f"| {fmt_ms(ms(first_delta) if first_delta else None)} |")
+        for area, a in sorted(by_area.items(), key=lambda kv: str(kv[0])):
+            ms = lambda t: (t - s["_t"]).total_seconds() * 1000
+            span = (a["last"] - a["b0"]).total_seconds() * 1000 if a["n"] else None
+            out.append(f"| {s['seq']} | {s['conn']} | {target} | `{json.dumps(args)}` | {area} | {fmt_ms(ms(a['first']))} "
+                       f"| {a['n']} | {a['bytes']:,} | {fmt_ms(span)} "
+                       f"| {fmt_ms(ms(a['delta']) if a['delta'] else None)} |")
     return out + [""]
+
 
 
 def section_heartbeats(events):
@@ -287,59 +273,32 @@ def section_heartbeats(events):
     return out + [""]
 
 
-def section_localview(events):
-    per_area = defaultdict(lambda: {"snap": 0, "delta": 0, "views": [], "orders": [], "contracts": set(),
-                                    "deletes": 0, "markets": Counter()})
-    for e in events:
-        if e["dir"] != "in" or e["type"] != "local_view":
-            continue
-        p = payload(e)
-        a = per_area[p.get("deliveryAreaId")]
-        a["snap" if p.get("isSnapshot") else "delta"] += 1
-        views = p.get("localViews", [])
-        a["views"].append(len(views))
-        n = 0
-        for lv in views:
-            a["contracts"].add(lv.get("contractId"))
-            a["markets"][lv.get("marketType")] += 1
-            for o in lv.get("buyOrders", []) + lv.get("sellOrders", []):
-                n += 1
-                if int(o.get("quantity", 0)) == 0:
-                    a["deletes"] += 1
-        a["orders"].append(n)
+def section_localview(acc):
     out = ["## Local view", "",
            "| area | snapshot frames | delta frames | contracts | books/frame avg (max) | orders/frame avg (max) "
            "| delete rows | market types |", "|---|---|---|---|---|---|---|---|"]
-    for area, a in sorted(per_area.items(), key=lambda kv: kv[0] or 0):
+    for area, a in sorted(acc.lv.items(), key=lambda kv: kv[0] or 0):
+        n = a["snap"] + a["delta"]
         out.append(f"| {area} | {a['snap']:,} | {a['delta']:,} | {len(a['contracts']):,} "
-                   f"| {statistics.mean(a['views']):.1f} ({max(a['views'])}) | {statistics.mean(a['orders']):.1f} ({max(a['orders'])}) "
+                   f"| {a['views'] / n:.1f} ({a['views_max']}) | {a['orders'] / n:.1f} ({a['orders_max']}) "
                    f"| {a['deletes']:,} | {dict(a['markets'])} |")
-    if not per_area:
+    if not acc.lv:
         out.append("| (no local view frames) | | | | | | | |")
     return out + [""]
 
 
-def section_contracts(events):
-    snapshots, deltas, products, added = Counter(), 0, Counter(), 0
-    transitions, via_snapshot = Counter(), Counter()
+def section_contracts(events, acc):
+    added, transitions, via_snapshot = 0, Counter(), Counter()
     for e in events:
-        if e["dir"] == "in" and e["type"] == "contract":
-            p = payload(e)
-            if p.get("isSnapshot"):
-                snapshots[short(e.get("wsSession"))] += len(p.get("contracts", []))
-                for c in p.get("contracts", []):
-                    products[c.get("productType")] += 1
-            else:
-                deltas += 1
-        elif e["type"] == "contract.added":
+        if e["type"] == "contract.added":
             added += 1
         elif e["type"] == "contract.state-change":
             d = e["data"]
             (via_snapshot if d.get("viaSnapshot") else transitions)[(d["from"], d["to"])] += 1
     out = ["## Contracts", "",
-           f"- Contracts in snapshots per wsSession: {dict(snapshots) or '-'}",
-           f"- Delta frames: {deltas:,}; contracts created while subscribed (`contract.added`): {added:,}",
-           f"- Product types in snapshots: {dict(products) or '-'}", "",
+           f"- Contracts in snapshots per wsSession: {dict(acc.csnap) or '-'}",
+           f"- Delta frames: {acc.cdeltas:,}; contracts created while subscribed (`contract.added`): {added:,}",
+           f"- Product types in snapshots: {dict(acc.products) or '-'}", "",
            "| from | to | live transitions | detected via re-snapshot |", "|---|---|---|---|"]
     for key in sorted(set(transitions) | set(via_snapshot)):
         out.append(f"| {key[0]} | {key[1]} | {transitions.get(key, 0):,} | {via_snapshot.get(key, 0):,} |")
@@ -364,123 +323,257 @@ def section_checks(events):
     return out + [""]
 
 
-def section_npq(events):
+class Acc:
+    """What the sections need from the (huge) frame stream, accumulated one event at a time in seq order.
+    Holds counters, small sets and per-subscription / per-book state, never the frames themselves."""
+
+    def __init__(self):
+        self.n, self.t0 = 0, None
+        self.fs = {}  # (conn, dir, type) -> [frames, snapshots, streamed, bytes, max bytes, multi-fragment, unknownFields]
+        self.unk_n, self.unk = 0, []  # frames with unknown fields (count, first 5 as text)
+        self.pmd2 = False
+        self.stomp_ids, self.bpmd_ids = set(), set()
+        # subscriptions: every subscribe, the open one per (conn, target), and the open ones by what answers them
+        self.subs, self.open, self.ans = [], {}, defaultdict(list)
+        # local view per area (section) and NPQ2/5/8/10/19/20
+        self.lv = {}
+        self.lts, self.bursts, self.unsol_n, self.unsol = {}, [], 0, []
+        self.rev, self.ok, self.gap_n, self.gap1, self.back_n, self.back1, self.max_orders = {}, 0, 0, None, 0, None, 0
+        self.zero, self.total_orders, self.empty, self.snap_books, self.first_zero = Counter(), Counter(), 0, 0, None
+        self.sig, self.dig, self.final, self.cur_min, self.late, self.per_area = {}, {}, set(), "", 0, Counter()
+        # contracts (section) and NPQ11/12/15
+        self.csnap, self.cdeltas, self.products = Counter(), 0, Counter()
+        self.updated_zero, self.markets, self.n11, self.numeric_enums = 0, Counter(), set(), 0
+
+    def feed(self, e):
+        self.n += 1
+        d, ty, conn = e["dir"], e["type"], e["conn"]
+        if self.t0 is None:
+            self.t0 = e["_t"] if "_t" in e else parse_ts(e["ts"])
+        if e.get("unknownFields"):
+            self.unk_n += 1
+            if len(self.unk) < 5:
+                self.unk.append(f"{conn} {ty} seq {e['seq']}")
+        if conn == "PMD2":
+            self.pmd2 = True
+        if d not in ("in", "out"):
+            return
+        p = payload(e)
+        s = self.fs.get((conn, d, ty))
+        if s is None:
+            s = self.fs[(conn, d, ty)] = [0, 0, 0, 0, 0, 0, 0]
+        b = e.get("bytes", 0)
+        s[0] += 1
+        s[3] += b
+        s[4] = max(s[4], b)
+        if "isSnapshot" in p:
+            s[2] += 1
+            s[1] += 1 if p["isSnapshot"] else 0
+        if e.get("fragments", 1) > 1:
+            s[5] += 1
+        if e.get("unknownFields"):
+            s[6] += 1
+        pmd = conn in ("PMD", "PMD2")
+        if d == "out":
+            if ty == "subscribe":
+                self.subscribe(e, pmd)
+            return
+        if conn == "STOMP" and ty == "contracts":
+            body = (e.get("frame") or {}).get("body")
+            for c in (body if isinstance(body, list) else [body] if isinstance(body, dict) else []):
+                if isinstance(c, dict) and c.get("contractId"):
+                    self.stomp_ids.add(str(c["contractId"]))
+        for sub in self.ans.get((conn, stomp_headers(e).get("subscription") if conn == "STOMP" else ty), ()):
+            if sub["ws"] == e.get("wsSession"):
+                self.answer(sub, e, p)
+        if ty == "local_view":
+            self.local_view(e, p, pmd)
+        elif ty == "contract":
+            self.contract(e, p, pmd)
+        if pmd and ty in ("contract", "local_view"):
+            self.burst(e, p)
+
+    def subscribe(self, e, pmd):
+        target, args = target_of(e)
+        prev = self.open.get((e["conn"], target))
+        if prev:  # the next subscribe for the same target ends the previous one's answers
+            prev["nxt"] = e["seq"]
+            self.ans[prev["key"]].remove(prev)
+        key = (e["conn"], args.get("id") if e["conn"] == "STOMP" else target)
+        sub = {"e": e, "target": target, "args": args, "ws": e.get("wsSession"), "nxt": None, "areas": {}, "key": key}
+        self.subs.append(sub)
+        self.open[(e["conn"], target)] = sub
+        self.ans[key].append(sub)
+        if pmd:  # NPQ2/5
+            for a in ((args.get("deliveryAreas") if isinstance(args, dict) else None) or [None]):
+                self.lts[((e["conn"], e.get("wsSession")), target, a)] = "subscribed"
+
+    def answer(self, sub, e, p):
+        area = "-" if e["conn"] == "STOMP" else p.get("deliveryAreaId", "-")
+        snap = is_snapshot(e)
+        a = sub["areas"].get(area)
+        if a is None:
+            a = sub["areas"][area] = {"first": parse_ts(e["ts"]), "n": 0, "bytes": 0, "b0": None, "last": None,
+                                      "open": True, "delta": None}
+        if a["open"]:
+            if snap:
+                t = parse_ts(e["ts"])
+                a["b0"] = a["b0"] or t
+                a["last"] = t
+                a["n"] += 1
+                a["bytes"] += e.get("bytes", 0)
+            else:
+                a["open"] = False
+        if not snap and a["delta"] is None:
+            a["delta"] = parse_ts(e["ts"])
+
+    def burst(self, e, p):
+        key = (e["conn"], e.get("wsSession"))
+        area = p.get("deliveryAreaId") if e["type"] == "local_view" else None
+        k = (key, e["type"], area)
+        state = self.lts.get(k)
+        if p.get("isSnapshot"):
+            if state == "subscribed":
+                self.bursts.append([e["seq"], 1])
+                self.lts[k] = ("burst", len(self.bursts) - 1)
+            elif isinstance(state, tuple) and state[0] == "burst":
+                self.bursts[state[1]][1] += 1
+            else:
+                self.unsol_n += 1
+                if len(self.unsol) < 10:
+                    self.unsol.append(e["seq"])
+        else:
+            self.lts[k] = "streaming"
+
+    def local_view(self, e, p, pmd):
+        area, snap = p.get("deliveryAreaId"), p.get("isSnapshot")
+        a = self.lv.get(area)
+        if a is None:
+            a = self.lv[area] = {"snap": 0, "delta": 0, "views": 0, "views_max": 0, "orders": 0, "orders_max": 0,
+                                 "contracts": set(), "deletes": 0, "markets": Counter()}
+        a["snap" if snap else "delta"] += 1
+        views = p.get("localViews", [])
+        if pmd and not snap:
+            self.per_area[area] += 1
+        n = 0
+        for lv in views:
+            mt, cid = lv.get("marketType"), lv.get("contractId")
+            a["contracts"].add(cid)
+            a["markets"][mt] += 1
+            orders = lv.get("buyOrders", []) + lv.get("sellOrders", [])
+            n += len(orders)
+            for o in orders:
+                if int(o.get("quantity", 0)) == 0:
+                    a["deletes"] += 1
+            if not pmd:
+                continue
+            k = (e["conn"], e.get("wsSession"), area, mt, cid)  # NPQ8
+            r = int(lv.get("revisionNo", 0))
+            if not snap and k in self.rev:
+                if r == self.rev[k] + 1:
+                    self.ok += 1
+                elif r > self.rev[k] + 1:
+                    self.gap_n += 1
+                    self.gap1 = self.gap1 or e["seq"]
+                else:
+                    self.back_n += 1
+                    self.back1 = self.back1 or e["seq"]
+                self.max_orders = max(self.max_orders, len(orders))
+            self.rev[k] = r
+            if snap:  # NPQ19
+                self.snap_books += 1
+                self.empty += 0 if orders else 1
+            for o in orders:  # NPQ10
+                self.total_orders[mt] += 1
+                if int(o.get("createdAtMs", 0)) == 0:
+                    self.zero[mt] += 1
+                    self.first_zero = self.first_zero or e["seq"]
+            if not snap:  # NPQ20
+                self.signature(e["ts"][:16], area, hash((mt, cid, tuple(
+                    (o.get("orderId"), o.get("price"), o.get("quantity")) for o in orders))))
+        a["views"] += len(views)
+        a["views_max"] = max(a["views_max"], len(views))
+        a["orders"] += n
+        a["orders_max"] = max(a["orders_max"], n)
+
+    def signature(self, minute, area, h):
+        """Delta sets per (minute, area), kept as a digest once the minute is two minutes behind the newest."""
+        if minute in self.final:
+            self.late += 1
+        self.sig.setdefault(minute, {}).setdefault(area, set()).add(h)
+        if minute > self.cur_min:
+            old, self.cur_min = self.cur_min, minute
+            for m in [m for m in self.sig if m not in (minute, old)]:
+                self.finalize(m)
+
+    def finalize(self, m):
+        for area, hs in self.sig.pop(m).items():
+            self.dig[(m, area)] = hash(tuple(sorted(hs)))
+        self.final.add(m)
+
+    def contract(self, e, p, pmd):
+        cs = p.get("contracts", [])
+        if p.get("isSnapshot"):
+            self.csnap[short(e.get("wsSession"))] += len(cs)
+            for c in cs:
+                self.products[c.get("productType")] += 1
+        else:
+            self.cdeltas += 1
+        if not pmd:
+            return
+        for c in cs:  # NPQ11/12/15/1
+            if int(c.get("updatedAtMs", 0)) == 0:
+                self.updated_zero += 1
+            if p.get("isSnapshot"):
+                self.markets[(c.get("marketId"), c.get("marketType"))] += 1
+            if c.get("marketId") == "N_11":
+                self.n11.add(c.get("contractId"))
+            self.bpmd_ids.add(("NX_" if c.get("marketType") == "MARKET_TYPE_XBID" else "NI_") + str(c.get("contractId")))
+            self.numeric_enums += sum(1 for f in ("productType", "marketType") if isinstance(c.get(f), int))
+            self.numeric_enums += sum(1 for s in c.get("deliveryAreaStates", []) if isinstance(s.get("state"), int))
+
+    def done(self):
+        for m in list(self.sig):
+            self.finalize(m)
+
+
+def section_npq(events, acc):
     """Facts per Nord Pool question, computed from this session (R-20)."""
     rows = []
 
     def add(npq, fact, value, evidence=""):
         rows.append((npq, fact, value, evidence))
 
-    pmd = [e for e in events if e["conn"] in ("PMD", "PMD2")]
-    frames_in = [e for e in pmd if e["dir"] == "in"]
-
     # NPQ2 / NPQ5: snapshot frames per subscribe, and snapshots not directly answering a subscribe.
-    bursts, unsolicited, last_target_state = [], [], {}
-    for e in pmd:
-        key = (e["conn"], e.get("wsSession"))
-        if e["dir"] == "out" and e["type"] == "subscribe":
-            target, args = target_of(e)
-            areas = args.get("deliveryAreas") if isinstance(args, dict) else None
-            for a in (areas or [None]):
-                last_target_state[(key, target, a)] = "subscribed"
-            continue
-        if e["dir"] != "in" or e["type"] not in ("contract", "local_view"):
-            continue
-        p = payload(e)
-        area = p.get("deliveryAreaId") if e["type"] == "local_view" else None
-        k = (key, e["type"], area)
-        state = last_target_state.get(k)
-        if p.get("isSnapshot"):
-            if state == "subscribed":
-                bursts.append([e])
-                last_target_state[k] = ("burst", len(bursts) - 1)
-            elif isinstance(state, tuple) and state[0] == "burst":
-                bursts[state[1]].append(e)
-            else:
-                unsolicited.append(e)
-        else:
-            last_target_state[k] = "streaming"
-    single = sum(1 for b in bursts if len(b) == 1)
+    bursts = acc.bursts
+    single = sum(1 for b in bursts if b[1] == 1)
     add("NPQ2", "snapshot bursts answered with exactly one frame", f"{single}/{len(bursts)}",
-        ", ".join(f"seq {b[0]['seq']} ({len(b)} frames)" for b in bursts if len(b) != 1)[:200] or
-        (f"first seq {bursts[0][0]['seq']}" if bursts else ""))
-    add("NPQ5", "snapshot frames not directly after a subscribe (mid-stream)", len(unsolicited),
-        ", ".join(str(e["seq"]) for e in unsolicited[:10]))
+        ", ".join(f"seq {b[0]} ({b[1]} frames)" for b in bursts if b[1] != 1)[:200] or
+        (f"first seq {bursts[0][0]}" if bursts else ""))
+    add("NPQ5", "snapshot frames not directly after a subscribe (mid-stream)", acc.unsol_n,
+        ", ".join(str(s) for s in acc.unsol))
 
     # NPQ8: revisions per (conn, wsSession, area, market, contract).
-    rev, ok, gaps, back, max_orders = {}, 0, [], [], 0
-    for e in frames_in:
-        if e["type"] != "local_view":
-            continue
-        p = payload(e)
-        for lv in p.get("localViews", []):
-            k = (e["conn"], e.get("wsSession"), p.get("deliveryAreaId"), lv.get("marketType"), lv.get("contractId"))
-            r = int(lv.get("revisionNo", 0))
-            if not p.get("isSnapshot") and k in rev:
-                if r == rev[k] + 1:
-                    ok += 1
-                elif r > rev[k] + 1:
-                    gaps.append(e["seq"])
-                else:
-                    back.append(e["seq"])
-                max_orders = max(max_orders, len(lv.get("buyOrders", [])) + len(lv.get("sellOrders", [])))
-            rev[k] = r
-    add("NPQ8", "delta books with revision +1 / gap / not increasing", f"{ok:,} / {len(gaps)} / {len(back)}",
-        f"first gap seq {gaps[0]}" if gaps else (f"first non-increasing seq {back[0]}" if back else ""))
-    add("NPQ8", "max orders in one delta book", max_orders)
+    add("NPQ8", "delta books with revision +1 / gap / not increasing", f"{acc.ok:,} / {acc.gap_n} / {acc.back_n}",
+        f"first gap seq {acc.gap1}" if acc.gap_n else (f"first non-increasing seq {acc.back1}" if acc.back_n else ""))
+    add("NPQ8", "max orders in one delta book", acc.max_orders)
 
     # NPQ10: created_at_ms = 0, by market type; NPQ19: empty books in snapshots.
-    zero, total_orders, empty, snap_books = Counter(), Counter(), 0, 0
-    first_zero = None
-    for e in frames_in:
-        if e["type"] != "local_view":
-            continue
-        p = payload(e)
-        for lv in p.get("localViews", []):
-            orders = lv.get("buyOrders", []) + lv.get("sellOrders", [])
-            if p.get("isSnapshot"):
-                snap_books += 1
-                empty += 0 if orders else 1
-            for o in orders:
-                m = lv.get("marketType")
-                total_orders[m] += 1
-                if int(o.get("createdAtMs", 0)) == 0:
-                    zero[m] += 1
-                    first_zero = first_zero or e["seq"]
+    zero, total_orders, empty, snap_books = acc.zero, acc.total_orders, acc.empty, acc.snap_books
     add("NPQ10", "orders with created_at_ms = 0, per market type",
         ", ".join(f"{m}: {zero[m]:,}/{n:,}" for m, n in total_orders.items()) or "no orders",
-        f"first seq {first_zero}" if first_zero else "")
+        f"first seq {acc.first_zero}" if acc.first_zero else "")
     add("NPQ19", "empty books in snapshots", f"{empty:,}/{snap_books:,}" + (f" ({empty / snap_books:.0%})" if snap_books else ""))
 
     # NPQ11 / NPQ12: contracts.
-    updated_zero, markets, n11 = 0, Counter(), set()
-    for e in frames_in:
-        if e["type"] != "contract":
-            continue
-        p = payload(e)
-        for c in p.get("contracts", []):
-            if int(c.get("updatedAtMs", 0)) == 0:
-                updated_zero += 1
-            if p.get("isSnapshot"):
-                markets[(c.get("marketId"), c.get("marketType"))] += 1
-            if c.get("marketId") == "N_11":
-                n11.add(c.get("contractId"))
-    add("NPQ11", "contract rows with updated_at_ms = 0", updated_zero)
-    add("NPQ12", "distinct N_11 contracts seen", len(n11))
+    add("NPQ11", "contract rows with updated_at_ms = 0", acc.updated_zero)
+    add("NPQ12", "distinct N_11 contracts seen", len(acc.n11))
     add("NPQ12", "snapshot contract rows per (marketId, marketType)",
-        ", ".join(f"{k[0]}/{k[1]}: {v:,}" for k, v in sorted(markets.items(), key=str)) or "-")
+        ", ".join(f"{k[0]}/{k[1]}: {v:,}" for k, v in sorted(acc.markets.items(), key=str)) or "-")
 
     # NPQ13 / NPQ15: unknown fields and unknown enum values (written as numbers).
-    unknown = [e for e in events if e.get("unknownFields")]
-    add("NPQ13/15", "frames with fields not in our .proto", len(unknown),
-        ", ".join(f"{e['conn']} {e['type']} seq {e['seq']}" for e in unknown[:5]))
-    numeric_enums = 0
-    for e in frames_in:
-        if e["type"] == "contract":
-            for c in payload(e).get("contracts", []):
-                numeric_enums += sum(1 for f in ("productType", "marketType") if isinstance(c.get(f), int))
-                numeric_enums += sum(1 for s in c.get("deliveryAreaStates", []) if isinstance(s.get("state"), int))
-    add("NPQ15", "unknown enum values in contract frames", numeric_enums)
+    add("NPQ13/15", "frames with fields not in our .proto", acc.unk_n, ", ".join(acc.unk))
+    add("NPQ15", "unknown enum values in contract frames", acc.numeric_enums)
 
     # NPQ16: error texts.
     errors = Counter(payload(e).get("message", json.dumps(payload(e))) for e in events if e["dir"] == "in" and e["type"] == "error")
@@ -496,22 +589,14 @@ def section_npq(events):
     add("NPQ18", "crossed predefined books (recorded findings)", checks.get("localview.crossed-book", 0),
         "custom blocks are counted only: see 'bapi.sh checks' (localview.crossed-book-custom-block)")
 
+
     # NPQ20: identical delta sets per minute, each area vs the area with most deltas.
-    sig = defaultdict(set)
-    per_area = Counter()
-    for e in frames_in:
-        if e["type"] != "local_view" or payload(e).get("isSnapshot"):
-            continue
-        p = payload(e)
-        a = p.get("deliveryAreaId")
-        per_area[a] += 1
-        for lv in p.get("localViews", []):
-            sig[(e["ts"][:16], a)].add((lv.get("marketType"), lv.get("contractId"), tuple(
-                (o.get("orderId"), o.get("price"), o.get("quantity")) for o in lv.get("buyOrders", []) + lv.get("sellOrders", []))))
+    acc.done()
+    per_area, dig = acc.per_area, acc.dig
     if len(per_area) > 1:
         ref = per_area.most_common(1)[0][0]
-        minutes = sorted({m for m, _ in sig})[1:-1] or sorted({m for m, _ in sig})
-        same = {a: sum(1 for m in minutes if sig.get((m, a)) == sig.get((m, ref))) for a in per_area if a != ref}
+        minutes = sorted({m for m, _ in dig})[1:-1] or sorted({m for m, _ in dig})
+        same = {a: sum(1 for m in minutes if dig.get((m, a)) == dig.get((m, ref))) for a in per_area if a != ref}
         add("NPQ20", f"minutes with identical delta sets vs area {ref}",
             ", ".join(f"{a}: {n}/{len(minutes)}" for a, n in sorted(same.items(), key=lambda kv: str(kv[0]))))
 
@@ -538,25 +623,13 @@ def section_npq(events):
         "; ".join(f"{e['conn']} seq {e['seq']}: {e['data'].get('status')} '{e['data'].get('description')}'" for e in closes[:5]) or "none")
 
     # NPQ14: second session with the same user.
-    pmd2 = [e for e in events if e["conn"] == "PMD2"]
-    if pmd2:
+    if acc.pmd2:
         opens = [e for e in events if e["type"] == "ws.open" and e["conn"] in ("PMD", "PMD2")]
         add("NPQ14", "PMD/PMD2 sessions opened", ", ".join(f"{e['conn']} {short(e.get('wsSession'))} seq {e['seq']}" for e in opens[:6]))
 
     # NPQ1: STOMP side by side.
-    stomp_ids = set()
-    for e in events:
-        if e["conn"] == "STOMP" and e["dir"] == "in" and e["type"] == "contracts":
-            body = (e.get("frame") or {}).get("body")
-            for c in (body if isinstance(body, list) else [body] if isinstance(body, dict) else []):
-                if isinstance(c, dict) and c.get("contractId"):
-                    stomp_ids.add(str(c["contractId"]))
+    stomp_ids, bpmd_ids = acc.stomp_ids, acc.bpmd_ids
     if stomp_ids:
-        bpmd_ids = set()
-        for e in frames_in:
-            if e["type"] == "contract":
-                for c in payload(e).get("contracts", []):
-                    bpmd_ids.add(("NX_" if c.get("marketType") == "MARKET_TYPE_XBID" else "NI_") + str(c.get("contractId")))
         add("NPQ1", "STOMP contract ids / found in BPMD via NI_/NX_ mapping / BPMD-only",
             f"{len(stomp_ids):,} / {len(stomp_ids & bpmd_ids):,} / {len(bpmd_ids - stomp_ids):,}")
 
@@ -785,24 +858,35 @@ def main():
     ap.add_argument("--ghost-csv", type=Path, help="also write the ghost rows as CSV to this file (R-56)")
     a = ap.parse_args()
 
-    events = load(a.session, a.conn)
+    events, acc = [], Acc()  # events: the small ones (lifecycle, out, connected/error/heartbeat); frames go to acc
+    for e in load(a.session, a.conn):
+        if e["dir"] != "in" or e["type"] in ("connected", "error", "heartbeat"):
+            e["_t"] = parse_ts(e["ts"])
+            events.append(e)
+        if not a.ghost_only:
+            acc.feed(e)
+    if DISORDER:
+        print(f"warning: {len(DISORDER)} events out of seq order within a file (first: {DISORDER[0]}); report may be wrong",
+              file=sys.stderr)
+    if acc.late:
+        print(f"warning: {acc.late} NPQ20 delta rows arrived for a minute already closed", file=sys.stderr)
     if a.ghost_csv:
         write_ghost_csv(ghost_rows(events), a.ghost_csv, a.session.name)
     if a.ghost_only:
         sys.stdout.reconfigure(encoding="utf-8")
         print("\n".join(section_ghost(events)))
         return
-    lines = [f"# Session report: {a.session.name}", "", f"{len(events):,} events", ""]
+    lines = [f"# Session report: {a.session.name}", "", f"{acc.n:,} events", ""]
     lines += section_manifest(a.session)
-    lines += section_timeline(events, a.timeline_limit)
-    lines += section_frame_stats(events)
-    lines += section_subscriptions(events)
+    lines += section_timeline(events, a.timeline_limit, acc.t0)
+    lines += section_frame_stats(acc)
+    lines += section_subscriptions(events, acc)
     lines += section_heartbeats(events)
-    lines += section_localview(events)
-    lines += section_contracts(events)
+    lines += section_localview(acc)
+    lines += section_contracts(events, acc)
     lines += section_checks(events)
     if a.npq:
-        lines += section_npq(events)
+        lines += section_npq(events, acc)
     if a.ghost:
         lines += section_ghost(events)
     text = "\n".join(lines)
