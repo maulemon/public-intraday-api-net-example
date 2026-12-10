@@ -100,7 +100,15 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
             {
                 var entry = Orders.BuildOrderEntry(CommandLine.ParseOverrides(args), out var clientOrderId);
                 Guard?.CheckEntry(entry); // R-42: throws when refused
-                if (await Trd.SendOrderEntryAsync(entry, clientOrderId, ct)) Guard?.EntrySent(entry, clientOrderId);
+                string? requestId = null;
+                // Registered before the frame goes out (the ack may follow at once). Undone only when the send returns
+                // false (not connected, nothing written); an exception may come after the write, so the entry stays pending.
+                var sent = await Trd.SendOrderEntryAsync(entry, clientOrderId, ct, id =>
+                {
+                    requestId = id;
+                    Guard?.EntrySending(entry, clientOrderId, id);
+                });
+                if (!sent && requestId is not null) Guard?.EntryNotSent(requestId);
                 break;
             }
             case "modify":

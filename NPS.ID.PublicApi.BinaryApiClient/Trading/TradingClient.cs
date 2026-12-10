@@ -28,8 +28,8 @@ public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClien
     /// <summary>Raised for every private trade payload (order guard, R-42).</summary>
     public event Action<PrivateTradePayload>? PrivateTradesReceived;
 
-    /// <summary>Raised for every trading ack (order guard, R-42).</summary>
-    public event Action<TradingAckPayload>? TradingAckReceived;
+    /// <summary>Raised for every trading ack with the frame's request id (order guard, R-42, S2).</summary>
+    public event Action<string?, TradingAckPayload>? TradingAckReceived;
 
     // -------------------------------------------------------------------------
     // Connection hooks
@@ -117,7 +117,7 @@ public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClien
 
             case ServerFrame.PayloadOneofCase.TradingAck:
                 TradingPrinters.PrintTradingAck(requestId, serverFrame.TradingAck);
-                TradingAckReceived?.Invoke(serverFrame.TradingAck);
+                TradingAckReceived?.Invoke(requestId, serverFrame.TradingAck);
                 break;
 
             case ServerFrame.PayloadOneofCase.OrderExecutionReport:
@@ -214,7 +214,8 @@ public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClien
     // Trading requests
     // -------------------------------------------------------------------------
 
-    public async Task<bool> SendOrderEntryAsync(OrderEntry entry, string clientOrderId, CancellationToken ct)
+    /// <param name="beforeSend">Called with the new request id just before the frame goes out (the guard registers the request there).</param>
+    public async Task<bool> SendOrderEntryAsync(OrderEntry entry, string clientOrderId, CancellationToken ct, Action<string>? beforeSend = null)
     {
         var order = entry.Orders[0];
         var description =
@@ -224,12 +225,12 @@ public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClien
             (order.HasExpireTimeMs ? $" expire={Format.Time(order.ExpireTimeMs)}" : "") +
             $" client_order_id=[{clientOrderId}]";
 
-        if (!await SendTradingRequestAsync(new TradingRequest { Entry = entry }, description, ct)) return false;
+        if (await SendTradingRequestAsync(new TradingRequest { Entry = entry }, description, ct, beforeSend) is null) return false;
         Orders.LastEnteredClientOrderId = clientOrderId;
         return true;
     }
 
-    public Task<bool> SendModificationAsync(OrderModification modification, CancellationToken ct)
+    public async Task<bool> SendModificationAsync(OrderModification modification, CancellationToken ct)
     {
         var description = modification.OpCase switch
         {
@@ -243,16 +244,18 @@ public sealed class TradingClient(BinaryApiSettings settings, SsoClient ssoClien
             _ => modification.OpCase.ToString()
         };
 
-        return SendTradingRequestAsync(new TradingRequest { Modification = modification },
-            $"{description} market={modification.MarketType}", ct);
+        return await SendTradingRequestAsync(new TradingRequest { Modification = modification },
+            $"{description} market={modification.MarketType}", ct) is not null;
     }
 
-    private async Task<bool> SendTradingRequestAsync(TradingRequest request, string description, CancellationToken ct)
+    /// <summary>Sends the request; returns its request id, or null when nothing went over the wire.</summary>
+    private async Task<string?> SendTradingRequestAsync(TradingRequest request, string description, CancellationToken ct, Action<string>? beforeSend = null)
     {
         var requestId = NewRequestId();
+        beforeSend?.Invoke(requestId);
         var sent = await SendAsync(new ClientFrame { RequestId = requestId, TradingRequest = request }, ct);
         if (sent) Log("REQUEST", $"request_id={requestId} {description}");
-        return sent;
+        return sent ? requestId : null;
     }
 
     // -------------------------------------------------------------------------

@@ -1,0 +1,151 @@
+using NPS.ID.PublicApi.BinaryApiClient.Trading;
+using NPS.Intraday.Edge.Trading.V2;
+
+namespace NPS.ID.PublicApi.BinaryApiClient.Tests;
+
+/// <summary>Guard ownership keyed by request id (S2/P5).</summary>
+public class OwnedOrdersTests
+{
+    private static TradingAckPayload Ack(OrderAckState state, long? orderId = null)
+    {
+        var a = new OrderAck { State = state };
+        if (orderId is { } id) a.OrderId = id;
+        return new TradingAckPayload { Acks = { a } };
+    }
+
+    private static OrderExecutionReport Report(long orderId, string clientOrderId = "", long? original = null) =>
+        new() { MarketType = MarketType.Local, OrderId = orderId, ClientOrderId = clientOrderId, OriginalOrderId = original ?? orderId };
+
+    private static OwnedOrders One(string requestId, string clientId)
+    {
+        var o = new OwnedOrders();
+        o.Add(requestId, MarketType.Local, "PF", clientId, DateTime.UtcNow);
+        return o;
+    }
+
+    [Fact]
+    public void PendingAckMakesOrderOurs()
+    {
+        var o = One("r1", "c1");
+        o.OnAck("r1", Ack(OrderAckState.Pending, 100));
+        Assert.True(o.IsOurs(Report(100, "other")));
+        Assert.Equal(100, o.PendingSnapshot().Single().OrderId);
+    }
+
+    [Fact]
+    public void AckRightAfterRegistrationMakesOrderOurs()
+    {
+        var o = new OwnedOrders();
+        o.Add("r1", MarketType.Local, "PF", "", DateTime.UtcNow);
+        o.OnAck("r1", Ack(OrderAckState.Pending, 55));
+        Assert.True(o.IsOurs(Report(55)));
+    }
+
+    [Fact]
+    public void RemovedPendingNeverMatches()
+    {
+        var o = One("r1", "c1");
+        Assert.True(o.Remove("r1"));
+        Assert.False(o.Remove("r1"));
+        o.OnAck("r1", Ack(OrderAckState.Pending, 55));
+        Assert.False(o.IsOurs(Report(55)));
+        Assert.False(o.IsOurs(Report(56, "c1")));
+        Assert.Equal(0, o.PendingCount);
+    }
+
+    [Fact]
+    public void RejectedAckAndRequestErrorsClearPending()
+    {
+        var o = One("r1", "c1");
+        o.OnAck("r1", Ack(OrderAckState.Rejected));
+        Assert.Equal(0, o.PendingCount);
+        o = One("r2", "c2");
+        o.OnAck("r2", new TradingAckPayload { RequestErrors = { new Error() } });
+        Assert.Equal(0, o.PendingCount);
+    }
+
+    [Fact]
+    public void AckOfAnotherRequestIsIgnored()
+    {
+        var o = One("r1", "c1");
+        o.OnAck("zzz", Ack(OrderAckState.Pending, 100));
+        o.OnAck(null, Ack(OrderAckState.Pending, 100));
+        Assert.False(o.IsOurs(Report(100)));
+    }
+
+    [Fact]
+    public void EmptyClientIdNeverMatchesForeignReport()
+    {
+        var o = One("r1", "");
+        Assert.False(o.IsOurs(Report(5, "")));
+        Assert.False(o.CanDeactivateByClientId(o.PendingSnapshot().Single()));
+    }
+
+    [Fact]
+    public void DuplicatedClientIdNeverMatchesForeignReport()
+    {
+        var o = One("r1", "dup");
+        o.Add("r2", MarketType.Local, "PF", "dup", DateTime.UtcNow);
+        Assert.False(o.IsOurs(Report(5, "dup")));
+        Assert.All(o.PendingSnapshot(), p => Assert.False(o.CanDeactivateByClientId(p)));
+        o.OnAck("r2", Ack(OrderAckState.Pending, 7));
+        Assert.True(o.IsOurs(Report(7, "dup")));
+    }
+
+    [Fact]
+    public void UniqueClientIdIsSecondaryMatch()
+    {
+        var o = One("r1", "mine");
+        Assert.True(o.IsOurs(Report(9, "mine")));
+        Assert.True(o.CanDeactivateByClientId(o.PendingSnapshot().Single()));
+    }
+
+    [Fact]
+    public void SuccessorIdsStillMatchAndReportClearsPending()
+    {
+        var o = One("r1", "c1");
+        o.OnAck("r1", Ack(OrderAckState.Pending, 100));
+        Assert.True(o.IsOurs(Report(101, "x", original: 100)));
+        o.ReportSeen(Report(100, "x"));
+        Assert.Equal(0, o.PendingCount);
+        Assert.True(o.IsOurs(new OrderExecutionReport { MarketType = MarketType.Local, OrderId = 102, OriginalOrderId = 100, PreviousOrderId = 101 }));
+    }
+
+    [Fact]
+    public void LegMatchesByOrderIdOrUniqueClientId()
+    {
+        var o = One("r1", "c1");
+        o.OnAck("r1", Ack(OrderAckState.Pending, 100));
+        Assert.True(o.IsOurLeg(MarketType.Local, 100, null));
+        Assert.True(o.IsOurLeg(MarketType.Local, null, "c1"));
+        Assert.False(o.IsOurLeg(MarketType.Local, 5, ""));
+    }
+
+    [Fact]
+    public void CleanupPlanSplitsAckedUniqueAndNoAck()
+    {
+        var o = new OwnedOrders();
+        o.Add("acked", MarketType.Local, "PF", "a", DateTime.UtcNow);
+        o.Add("unique", MarketType.Local, "PF", "u", DateTime.UtcNow);
+        o.Add("empty", MarketType.Local, "PF", "", DateTime.UtcNow);
+        o.Add("rep1", MarketType.Local, "PF", "dup", DateTime.UtcNow);
+        o.Add("rep2", MarketType.Local, "PF", "dup", DateTime.UtcNow);
+        o.OnAck("acked", Ack(OrderAckState.Pending, 10));
+        var plan = o.CleanupPlan([]).ToDictionary(x => x.Entry.RequestId, x => x.Kind);
+        Assert.Equal(OwnedOrders.CleanupKind.ByOrderId, plan["acked"]);
+        Assert.Equal(OwnedOrders.CleanupKind.ByClientId, plan["unique"]);
+        Assert.Equal(OwnedOrders.CleanupKind.NoAck, plan["empty"]);
+        Assert.Equal(OwnedOrders.CleanupKind.NoAck, plan["rep1"]);
+        Assert.Equal(OwnedOrders.CleanupKind.NoAck, plan["rep2"]);
+        Assert.DoesNotContain("acked", o.CleanupPlan([10]).Select(x => x.Entry.RequestId));
+    }
+
+    [Fact]
+    public void RejectedAckKeepsRequestWhileAnotherAckIsPending()
+    {
+        var o = One("r1", "c1");
+        o.OnAck("r1", new TradingAckPayload { Acks = { new OrderAck { State = OrderAckState.Rejected }, new OrderAck { State = OrderAckState.Pending, OrderId = 8 } } });
+        Assert.Equal(1, o.PendingCount);
+        Assert.True(o.IsOurs(Report(8)));
+    }
+}

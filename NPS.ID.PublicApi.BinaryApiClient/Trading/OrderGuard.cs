@@ -27,14 +27,10 @@ public sealed class OrderGuard
     private readonly FrameRecorder _recorder;
 
     private readonly Lock _lock = new();
-    private readonly HashSet<string> _ourClientOrderIds = [];
-    private readonly HashSet<(MarketType, long)> _ourOrderIds = [];
-    private readonly Dictionary<string, PendingEntry> _pending = new();
+    private readonly OwnedOrders _owned = new();
     private readonly SemaphoreSlim _cleanupGate = new(1, 1);
     private int _entries, _modifies;
     private volatile string? _trippedReason;
-
-    private sealed record PendingEntry(MarketType Market, string Portfolio, DateTime SentAt);
 
     public OrderGuard(TradingGuardSettings settings, string tradingHost, TradingClient trading, PmdClient pmd, FrameRecorder recorder)
     {
@@ -158,16 +154,19 @@ public sealed class OrderGuard
     // Ownership and counters
     // -------------------------------------------------------------------------
 
-    /// <summary>An order entry was sent: its client_order_id is ours from now on.</summary>
-    public void EntrySent(OrderEntry entry, string clientOrderId)
+    /// <summary>Called just before an order entry goes out: its request is ours from now on (an ack may arrive at once).</summary>
+    public void EntrySending(OrderEntry entry, string clientOrderId, string requestId)
     {
         if (!Enabled) return;
         Interlocked.Increment(ref _entries);
-        lock (_lock)
-        {
-            _ourClientOrderIds.Add(clientOrderId);
-            _pending[clientOrderId] = new PendingEntry(entry.MarketType, entry.Orders[0].PortfolioId, DateTime.UtcNow);
-        }
+        _owned.Add(requestId, entry.MarketType, entry.Orders[0].PortfolioId, clientOrderId, DateTime.UtcNow);
+    }
+
+    /// <summary>The send did not happen (returned false or threw): forget the request.</summary>
+    public void EntryNotSent(string requestId)
+    {
+        if (!Enabled || !_owned.Remove(requestId)) return;
+        Interlocked.Decrement(ref _entries);
     }
 
     public void ModifySent()
@@ -175,19 +174,7 @@ public sealed class OrderGuard
         if (Enabled) Interlocked.Increment(ref _modifies);
     }
 
-    /// <summary>Ours = our client_order_id, or a successor (original/previous order id) of one of our orders.</summary>
-    private bool IsOurs(OrderExecutionReport r)
-    {
-        lock (_lock)
-        {
-            if (_ourOrderIds.Contains((r.MarketType, r.OrderId))) return true;
-            var ours = (!string.IsNullOrEmpty(r.ClientOrderId) && _ourClientOrderIds.Contains(r.ClientOrderId))
-                       || _ourOrderIds.Contains((r.MarketType, r.OriginalOrderId))
-                       || (r.HasPreviousOrderId && _ourOrderIds.Contains((r.MarketType, r.PreviousOrderId)));
-            if (ours) _ourOrderIds.Add((r.MarketType, r.OrderId));
-            return ours;
-        }
-    }
+    private bool IsOurs(OrderExecutionReport r) => _owned.IsOurs(r);
 
     private List<OrderExecutionReport> OurActive()
     {
@@ -200,9 +187,7 @@ public sealed class OrderGuard
     private int ActiveCount()
     {
         if (!Enabled) return 0;
-        int pending;
-        lock (_lock) pending = _pending.Count;
-        return OurActive().Count + pending;
+        return OurActive().Count + _owned.PendingCount;
     }
 
     private void OnExecutionReports(OrderExecutionReportPayload payload)
@@ -210,7 +195,7 @@ public sealed class OrderGuard
         foreach (var r in payload.OrderExecutionReports)
         {
             if (!IsOurs(r)) continue;
-            lock (_lock) _pending.Remove(r.ClientOrderId);
+            _owned.ReportSeen(r);
             var fill = r.Action is OrderAction.PartialExecution or OrderAction.FullExecution
                        || (r.HasRemainingQuantity && r.RemainingQuantity < r.Quantity);
             if (fill) Trip($"fill on our order {r.OrderId} ({r.Action})");
@@ -222,19 +207,11 @@ public sealed class OrderGuard
         foreach (var t in payload.PrivateTrades)
         foreach (var leg in t.Legs)
         {
-            bool ours;
-            lock (_lock)
-                ours = (leg.HasRefOrderId && _ourOrderIds.Contains((t.MarketType, leg.RefOrderId)))
-                       || (leg.HasClientOrderId && _ourClientOrderIds.Contains(leg.ClientOrderId));
-            if (ours) Trip($"private trade {t.TradeId} on our order {leg.RefOrderId}");
+            if (_owned.IsOurLeg(t.MarketType, leg.HasRefOrderId ? leg.RefOrderId : null, leg.HasClientOrderId ? leg.ClientOrderId : null)) Trip($"private trade {t.TradeId} on our order {leg.RefOrderId}");
         }
     }
 
-    private void OnTradingAck(TradingAckPayload ack)
-    {
-        foreach (var a in ack.Acks.Where(a => a.State == OrderAckState.Rejected && a.HasClientOrderId))
-            lock (_lock) _pending.Remove(a.ClientOrderId);
-    }
+    private void OnTradingAck(string? requestId, TradingAckPayload ack) => _owned.OnAck(requestId, ack);
 
     // -------------------------------------------------------------------------
     // Trip and cleanup
@@ -256,7 +233,7 @@ public sealed class OrderGuard
     }
 
     /// <summary>
-    /// Deactivates all our active orders (and entries not yet reported, by client_order_id), waits up to 10 s for
+    /// Deactivates all our active orders (and entries not yet reported: by order id once acked, by a unique non-empty client_order_id before that, else listed as <c>no-ack</c>), waits up to 10 s for
     /// them to become inactive, records <c>guard.cleanup</c>. Never touches other users' orders.
     /// </summary>
     public async Task<object> CleanupAsync(string trigger)
@@ -266,8 +243,7 @@ public sealed class OrderGuard
         try
         {
             var active = OurActive();
-            List<(string ClientOrderId, PendingEntry Entry)> pending;
-            lock (_lock) pending = _pending.Select(p => (p.Key, p.Value)).ToList();
+            var pending = _owned.CleanupPlan(active.Select(o => o.OrderId).ToList());
 
             var deactivated = new List<string>();
             foreach (var o in active)
@@ -279,14 +255,14 @@ public sealed class OrderGuard
                 };
                 if (await _trading.SendModificationAsync(m, CancellationToken.None)) deactivated.Add(o.OrderId.ToString());
             }
-            foreach (var (clientOrderId, entry) in pending)
+            foreach (var (p, kind) in pending)
             {
-                var m = new OrderModification
-                {
-                    MarketType = entry.Market,
-                    Deactivate = new Deactivate { Refs = { new OrderRef { ClientOrderId = clientOrderId, PortfolioId = entry.Portfolio } } },
-                };
-                if (await _trading.SendModificationAsync(m, CancellationToken.None)) deactivated.Add(clientOrderId);
+                if (kind == OwnedOrders.CleanupKind.NoAck) continue;
+                var reference = kind == OwnedOrders.CleanupKind.ByOrderId
+                    ? new OrderRef { OrderId = p.OrderId!.Value, PortfolioId = p.Portfolio }
+                    : new OrderRef { ClientOrderId = p.ClientOrderId, PortfolioId = p.Portfolio };
+                var m = new OrderModification { MarketType = p.Market, Deactivate = new Deactivate { Refs = { reference } } };
+                if (await _trading.SendModificationAsync(m, CancellationToken.None)) deactivated.Add(PendingLabel(p));
             }
 
             var deadline = DateTime.UtcNow.AddSeconds(10);
@@ -294,12 +270,14 @@ public sealed class OrderGuard
             while (true)
             {
                 stillActive = OurActive().Select(o => o.OrderId.ToString()).ToList();
-                lock (_lock) stillActive.AddRange(_pending.Keys);
+                stillActive.AddRange(_owned.PendingSnapshot().Select(PendingLabel));
                 if (stillActive.Count == 0 || DateTime.UtcNow >= deadline) break;
                 await Task.Delay(200);
             }
 
-            var result = new { trigger, deactivated, stillActive };
+            var noAck = _owned.PendingSnapshot().Where(p => p.OrderId is null && !_owned.CanDeactivateByClientId(p))
+                .Select(p => new { reason = "no-ack", requestId = p.RequestId, clientOrderId = p.ClientOrderId }).ToList();
+            var result = new { trigger, deactivated, stillActive, noAck };
             _recorder.RecordControl(FrameRecorder.AllConnections, "guard.cleanup", null, result);
             ConsoleIO.Write($"[GUARD] cleanup ({trigger}): deactivated [{string.Join(", ", deactivated)}], still active [{string.Join(", ", stillActive)}]");
             return result;
@@ -309,6 +287,10 @@ public sealed class OrderGuard
             _cleanupGate.Release();
         }
     }
+
+    /// <summary>Order id once acked, else the unique client order id, else <c>no-ack:&lt;requestId&gt;</c> (never guessed).</summary>
+    private string PendingLabel(OwnedOrders.Pending p) =>
+        p.OrderId?.ToString() ?? (_owned.CanDeactivateByClientId(p) ? p.ClientOrderId : $"no-ack:{p.RequestId}");
 
     private static PmdMarketType ToPmd(MarketType m) => m switch
     {
