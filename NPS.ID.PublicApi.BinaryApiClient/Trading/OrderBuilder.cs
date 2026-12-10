@@ -28,15 +28,15 @@ public sealed class OrderBuilder(ContractCache contracts, ConfigurationCache con
     /// <summary>
     /// Builds an <see cref="OrderEntry"/>. Without overrides a random tradable contract / portfolio /
     /// area is picked from the caches (requires <c>csub</c> and <c>cfgsub</c> to have delivered data).
-    /// Supported keys: side, qty, price, contract, portfolio, area, market, tif, expire (minutes), state, text, clientOrderId (sent verbatim).
+    /// Supported keys: side, qty, price, contract, portfolio, area, market, tif, expire (minutes), expireAt, state, text, clientOrderId (sent verbatim).
     /// </summary>
-    public OrderEntry BuildOrderEntry(IReadOnlyDictionary<string, string> o, out string clientOrderId)
+    public OrderEntry BuildOrderEntry(IReadOnlyDictionary<string, string> o, out string clientOrderId, bool force = false)
     {
         var (contractId, portfolioId, areaId, market) = ResolveContractPortfolioArea(o);
 
         var side = o.TryGetValue("side", out var s) ? ParseEnum<OrderSide>(s, "ORDER_SIDE") : OrderSide.Sell;
         var tif  = o.TryGetValue("tif", out var t) ? ParseEnum<OrderTimeInForce>(t, "ORDER_TIME_IN_FORCE")
-                 : o.ContainsKey("expire") ? OrderTimeInForce.Gtd
+                 : HasExpiry(o) ? OrderTimeInForce.Gtd
                  : OrderTimeInForce.Gfs;
         var state = o.TryGetValue("state", out var st) ? ParseEnum<OrderEntryState>(st, "ORDER_ENTRY_STATE") : OrderEntryState.Acti;
 
@@ -58,7 +58,7 @@ public sealed class OrderBuilder(ContractCache contracts, ConfigurationCache con
         };
 
         if (tif == OrderTimeInForce.Gtd)
-            order.ExpireTimeMs = ResolveExpiry(o);
+            order.ExpireTimeMs = ResolveExpiry(o, force);
 
         return new OrderEntry { MarketType = market, RejectPartially = false, Orders = { order } };
     }
@@ -84,12 +84,12 @@ public sealed class OrderBuilder(ContractCache contracts, ConfigurationCache con
     /// Builds a <c>modify</c> for an order known from the OER cache. Unchanged fields are restated from
     /// the cached report. Supported keys: qty, price, tif, expire (minutes), text.
     /// </summary>
-    public OrderModification BuildModify(string idOrAlias, IReadOnlyDictionary<string, string> o)
+    public OrderModification BuildModify(string idOrAlias, IReadOnlyDictionary<string, string> o, bool force = false)
     {
         var oer = ResolveOrder(idOrAlias);
 
         var tif = o.TryGetValue("tif", out var t) ? ParseEnum<OrderTimeInForce>(t, "ORDER_TIME_IN_FORCE")
-                : o.ContainsKey("expire") ? OrderTimeInForce.Gtd
+                : HasExpiry(o) ? OrderTimeInForce.Gtd
                 : oer.TimeInForce;
 
         var payload = new ModifyOrder
@@ -108,9 +108,9 @@ public sealed class OrderBuilder(ContractCache contracts, ConfigurationCache con
         }
 
         if (tif == OrderTimeInForce.Gtd)
-            payload.ExpireTimeMs = o.ContainsKey("expire") ? ResolveExpiry(o)
+            payload.ExpireTimeMs = HasExpiry(o) ? ResolveExpiry(o, force)
                                  : oer.HasExpireTimeMs ? oer.ExpireTimeMs
-                                 : ResolveExpiry(o);
+                                 : ResolveExpiry(o, force);
 
         if (o.TryGetValue("text", out var text)) payload.Text = text;
         else if (oer.HasText) payload.Text = oer.Text;
@@ -271,10 +271,21 @@ public sealed class OrderBuilder(ContractCache contracts, ConfigurationCache con
     };
 
     /// <summary>GTD expiry: now + <c>expire</c> minutes (default 6h), rounded down to a 5-minute boundary as required by the API.</summary>
-    private static long ResolveExpiry(IReadOnlyDictionary<string, string> o)
+    private static bool HasExpiry(IReadOnlyDictionary<string, string> o) => o.ContainsKey("expire") || o.ContainsKey("expireAt");
+
+    /// <summary>
+    /// <c>expireAt=&lt;ISO-8601 UTC | unix ms&gt;</c> is used exactly (no rounding, past values allowed); it wins over <c>expire</c>.
+    /// <c>expire</c> must be positive unless <paramref name="force"/>.
+    /// </summary>
+    private static long ResolveExpiry(IReadOnlyDictionary<string, string> o, bool force = false)
     {
+        if (o.TryGetValue("expireAt", out var at))
+            return long.TryParse(at, out var unixMs) ? unixMs
+                : DateTimeOffset.TryParse(at, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var iso)
+                    ? iso.ToUnixTimeMilliseconds()
+                    : throw new CommandException($"Invalid expireAt '{at}' (ISO-8601 UTC or unix ms).");
         var minutes = o.TryGetValue("expire", out var e)
-            ? int.TryParse(e, out var parsed) && parsed > 0 ? parsed : throw new CommandException($"Invalid expire minutes '{e}'.")
+            ? int.TryParse(e, out var parsed) && (parsed > 0 || force) ? parsed : throw new CommandException($"Invalid expire minutes '{e}'.")
             : DefaultGtdExpiryMinutes;
 
         var target = DateTimeOffset.UtcNow.AddMinutes(minutes);

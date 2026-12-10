@@ -147,4 +147,62 @@ public class GuardRulesTests
         var verdict = GuardRules.Evaluate(Buy(), new TradingGuardSettings { Enabled = true }, Context());
         Assert.False(verdict.Allowed);
     }
+
+    // ---- force (R3, P2, P3) ----
+
+    private static TradingGuardSettings Forcing(Action<TradingGuardSettings>? edit = null) =>
+        Settings(s => { s.AllowForce = true; edit?.Invoke(s); });
+
+    private static GuardVerdict Forced(GuardRequest r, GuardContext c, TradingGuardSettings? s = null) =>
+        GuardRules.Evaluate(r, s ?? Forcing(), c, force: true);
+
+    [Fact] public void Force_not_allowed_without_AllowForce() =>
+        Assert.Equal("force-not-allowed", GuardRules.Evaluate(Buy(), Settings(), Context(), force: true).Rule);
+
+    [Fact] public void Force_ignored_flag_off_is_unchanged() =>
+        Assert.Equal(Rule(Buy(qty: 5000), Context()), GuardRules.Evaluate(Buy(qty: 5000), Forcing(), Context(), force: false).Rule);
+
+    [Fact] public void Force_still_refuses_tripped() =>
+        Assert.Equal("tripped", Forced(Buy(), Context() with { Tripped = true }).Rule);
+
+    [Fact] public void Force_still_refuses_test_host() =>
+        Assert.Equal("test-host", Forced(Buy(), Context() with { TradingHost = "wss://x.nordpoolgroup.com/api/v2/{0}" }).Rule);
+
+    [Fact] public void Force_checks_test_host_even_when_not_required() =>
+        Assert.Equal("test-host", Forced(Buy(), Context() with { TradingHost = "ws://127.0.0.1:5099/trd/api/v2/{0}" },
+            Forcing(s => s.RequireTestHost = false)).Rule);
+
+    [Fact] public void Force_clean_request_bypasses_none()
+    {
+        var v = Forced(Buy(), Context());
+        Assert.True(v.Allowed);
+        Assert.Equal("none", v.Bypassed);
+    }
+
+    [Theory]
+    [MemberData(nameof(BypassedRules))]
+    public void Force_bypasses_every_other_rule(string rule, GuardRequest request, GuardContext context)
+    {
+        Assert.Equal(rule, Rule(request, context));
+        var v = Forced(request, context);
+        Assert.True(v.Allowed);
+        Assert.Equal(rule, v.Bypassed);
+    }
+
+    public static TheoryData<string, GuardRequest, GuardContext> BypassedRules() => new()
+    {
+        { "not-ours", Buy() with { Cmd = "modify", OrderId = 1 }, Context() with { Ours = false } },
+        { "market-area", Buy() with { Area = 8 }, Context() },
+        { "portfolio", Buy() with { Portfolio = "OTHER" }, Context() },
+        { "contract-state", Buy(), Context(Contract(state: PmdV2.ContractState.Iact)) },
+        { "lead-time", Buy(), Context(Contract(hoursAhead: 1)) },
+        { "quantity", Buy(qty: 5000), Context() },
+        { "tif", Buy() with { Tif = OrderTimeInForce.Gfs }, Context() },
+        { "expire", Buy() with { ExpireTimeMs = Now.AddMinutes(-5).ToUnixTimeMilliseconds() }, Context() },
+        { "book-unknown", Buy(), Context(areaKnown: false) },
+        { "distance", Buy(price: 9990), Context(ask: 10000) },
+        { "self-cross", Buy(), Context() with { OwnOppositePrices = [5] } },
+        { "limit-active", Buy(), Context() with { ActiveOrders = 3 } },
+        { "limit-entries", Buy(), Context() with { Entries = 20 } },
+    };
 }

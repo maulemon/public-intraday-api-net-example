@@ -16,7 +16,7 @@ public sealed record GuardContext(
     IReadOnlyList<long> OwnOppositePrices, int ActiveOrders, int Entries, int Modifies, bool Tripped, bool Ours = true);
 
 /// <summary>Outcome of the rules: <c>Rule</c> is <c>ok</c> or the name of the first rule that refused.</summary>
-public sealed record GuardVerdict(string Rule, string? Detail)
+public sealed record GuardVerdict(string Rule, string? Detail, string? Bypassed = null)
 {
     public bool Allowed => Rule == "ok";
 }
@@ -24,7 +24,22 @@ public sealed record GuardVerdict(string Rule, string? Detail)
 /// <summary>The order guard's rules (R-42), as a pure function so every rule can be unit-tested.</summary>
 public static class GuardRules
 {
-    public static GuardVerdict Evaluate(GuardRequest r, TradingGuardSettings s, GuardContext c)
+    /// <summary>
+    /// With <paramref name="force"/>: refuses only <c>tripped</c>, <c>force-not-allowed</c> (AllowForce off) and <c>test-host</c>
+    /// (checked even when RequireTestHost is false); otherwise the rules still run and the first refusal is returned as <c>Bypassed</c>.
+    /// </summary>
+    public static GuardVerdict Evaluate(GuardRequest r, TradingGuardSettings s, GuardContext c, bool force = false)
+    {
+        if (!force) return EvaluateRules(r, s, c);
+        if (c.Tripped) return new("tripped", "the guard tripped; no orders until restart");
+        if (!s.AllowForce) return new("force-not-allowed", "Trading:Guard:AllowForce is false");
+        if (!c.TradingHost.Contains(".test.", StringComparison.OrdinalIgnoreCase))
+            return new("test-host", "the Trading host does not contain '.test.'");
+        var normal = EvaluateRules(r, s, c);
+        return new("ok", null, normal.Allowed ? "none" : normal.Rule);
+    }
+
+    private static GuardVerdict EvaluateRules(GuardRequest r, TradingGuardSettings s, GuardContext c)
     {
         static GuardVerdict No(string rule, string detail) => new(rule, detail);
         var market = MarketName(r.Market);

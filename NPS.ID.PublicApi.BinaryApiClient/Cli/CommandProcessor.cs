@@ -98,8 +98,9 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
             // ---------------- Trading requests ----------------
             case "order":
             {
-                var entry = Orders.BuildOrderEntry(CommandLine.ParseOverrides(args), out var clientOrderId);
-                Guard?.CheckEntry(entry); // R-42: throws when refused
+                var (force, rest) = TakeForce(args);
+                var entry = Orders.BuildOrderEntry(CommandLine.ParseOverrides(rest), out var clientOrderId, force);
+                Guard?.CheckEntry(entry, force); // R-42: throws when refused
                 string? requestId = null;
                 // Registered before the frame goes out (the ack may follow at once). Undone only when the send returns
                 // false (not connected, nothing written); an exception may come after the write, so the entry stays pending.
@@ -114,8 +115,9 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
             case "modify":
             {
                 if (args.Length == 0) throw new CommandException("Usage: modify <orderId|clientOrderId|last> [qty=..] [price=..] [tif=..] [expire=<min>] [text=..]");
-                var modification = Orders.BuildModify(args[0], CommandLine.ParseOverrides(args[1..]));
-                Guard?.CheckModify(modification);
+                var (force, rest) = TakeForce(args[1..]);
+                var modification = Orders.BuildModify(args[0], CommandLine.ParseOverrides(rest), force);
+                Guard?.CheckModify(modification, force);
                 if (await Trd.SendModificationAsync(modification, ct)) Guard?.ModifySent();
                 break;
             }
@@ -345,6 +347,13 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
     }
 
     private OrderGuard? Guard => connections.Guard;
+
+    /// <summary>Takes the bare <c>force</c> flag (R3) out of the arguments.</summary>
+    private static (bool Force, string[] Args) TakeForce(string[] args)
+    {
+        var rest = args.Where(a => !a.Equals("force", StringComparison.OrdinalIgnoreCase)).ToArray();
+        return (rest.Length != args.Length, rest);
+    }
 
     /// <summary><c>trading cleanup</c> | <c>trading trip</c> (R-42; only with the order guard on).</summary>
     private async Task TradingGuardAsync(string[] args)

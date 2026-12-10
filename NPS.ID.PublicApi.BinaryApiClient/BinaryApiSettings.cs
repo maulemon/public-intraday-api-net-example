@@ -363,6 +363,9 @@ public class TradingGuardSettings
     /// <summary>Refuse every order when the Trading host does not contain <c>.test.</c>.</summary>
     public bool RequireTestHost { get; set; } = true;
 
+    /// <summary>Allow the per-command <c>force</c> flag, which bypasses every rule except <c>tripped</c> and <c>test-host</c> (the test-host check then runs even when <see cref="RequireTestHost"/> is false). Default false.</summary>
+    public bool AllowForce { get; set; }
+
     /// <summary>Allowed (market, delivery area) pairs, e.g. <c>{"market":"LOCAL","area":33}</c>. Empty = refuse all.</summary>
     public List<GuardMarketArea> Allowed { get; set; } = [];
 

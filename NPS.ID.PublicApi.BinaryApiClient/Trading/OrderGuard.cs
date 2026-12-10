@@ -13,7 +13,7 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Trading;
 /// tracks which orders this process entered (never other users' orders, NPQ22), cleans them up, and trips on a fill.
 /// Off by default; when off nothing here changes the client's behaviour.
 /// <list type="bullet">
-/// <item><c>guard.order-allowed</c> / <c>guard.order-refused</c>: every check (conn ALL)</item>
+/// <item><c>guard.order-allowed</c> / <c>guard.order-refused</c>: every check (conn ALL); <c>guard.order-forced</c> instead of allowed for a <c>force</c> command (<c>bypassed</c> = the rule that would have refused, or <c>none</c>; <c>guard: "off"</c> when the guard is off)</item>
 /// <item><c>guard.tripped</c> <c>{reason}</c>: a private trade or fill on one of our orders, <c>trading trip</c>, or <c>control/STOP</c></item>
 /// <item><c>guard.cleanup</c> <c>{deactivated, stillActive}</c>: our active orders deactivated</item>
 /// </list>
@@ -72,19 +72,19 @@ public sealed class OrderGuard
     // -------------------------------------------------------------------------
 
     /// <summary>Checks an order entry; throws <see cref="CommandException"/> when refused. No-op when disabled.</summary>
-    public void CheckEntry(OrderEntry entry)
+    public void CheckEntry(OrderEntry entry, bool force = false)
     {
-        if (!Enabled) return;
+        if (!Enabled) { RecordForceOff("order", force); return; }
         var o = entry.Orders.Count == 1 ? entry.Orders[0] : throw Refuse("order", "quantity", "exactly one order per entry");
         var request = new GuardRequest("order", entry.MarketType, o.DeliveryAreaId, o.ContractIds.FirstOrDefault(), o.Side,
             o.UnitPrice, o.Quantity, o.TimeInForce, o.HasExpireTimeMs ? o.ExpireTimeMs : null, o.PortfolioId);
-        Check(request, ours: true);
+        Check(request, ours: true, force);
     }
 
     /// <summary>Checks a modify of a cached order (the new price/quantity); throws when refused. No-op when disabled.</summary>
-    public void CheckModify(OrderModification modification)
+    public void CheckModify(OrderModification modification, bool force = false)
     {
-        if (!Enabled) return;
+        if (!Enabled) { RecordForceOff("modify", force); return; }
         foreach (var item in modification.Modify.Items)
         {
             var oer = _trading.Orders.All.FirstOrDefault(x => x.OrderId == item.Ref.OrderId && x.MarketType == modification.MarketType);
@@ -92,7 +92,7 @@ public sealed class OrderGuard
             var request = new GuardRequest("modify", modification.MarketType, oer?.DeliveryAreaId ?? 0, p.HasContractId ? p.ContractId : oer?.ContractId ?? 0,
                 oer?.Side ?? OrderSide.Unspecified, p.UnitPrice, p.Quantity, p.TimeInForce, p.HasExpireTimeMs ? p.ExpireTimeMs : null,
                 item.Ref.PortfolioId, item.Ref.OrderId);
-            Check(request, ours: oer is not null && IsOurs(oer));
+            Check(request, ours: oer is not null && IsOurs(oer), force);
         }
     }
 
@@ -103,13 +103,25 @@ public sealed class OrderGuard
         throw Refuse(cmd, "bad-request", "deliberately invalid requests are refused while the guard is on");
     }
 
-    private void Check(GuardRequest r, bool ours)
+    /// <summary>Guard off: <c>force</c> is recorded and changes nothing.</summary>
+    private void RecordForceOff(string cmd, bool force)
+    {
+        if (force) _recorder.RecordControl(FrameRecorder.AllConnections, "guard.order-forced", null, new { cmd, guard = "off" });
+    }
+
+    private void Check(GuardRequest r, bool ours, bool force)
     {
         var (known, bid, ask) = _pmd.LocalView.Best(r.Area, ToPmd(r.Market), r.ContractId);
         var context = new GuardContext(_tradingHost, DateTimeOffset.UtcNow, _pmd.Contracts.Get(r.ContractId), known, bid, ask,
             OwnOppositePrices(r), ActiveCount(), Entries, Volatile.Read(ref _modifies), Tripped, ours);
-        var verdict = GuardRules.Evaluate(r, _settings, context);
+        var verdict = GuardRules.Evaluate(r, _settings, context, force);
         var data = EventData(r, context, verdict);
+        if (verdict.Allowed && force)
+        {
+            data["bypassed"] = verdict.Bypassed;
+            _recorder.RecordControl(FrameRecorder.AllConnections, "guard.order-forced", null, data);
+            return;
+        }
         if (verdict.Allowed)
         {
             _recorder.RecordControl(FrameRecorder.AllConnections, "guard.order-allowed", null, data);
@@ -162,7 +174,7 @@ public sealed class OrderGuard
         _owned.Add(requestId, entry.MarketType, entry.Orders[0].PortfolioId, clientOrderId, DateTime.UtcNow);
     }
 
-    /// <summary>The send did not happen (returned false or threw): forget the request.</summary>
+    /// <summary>The send did not happen (the send returned false): forget the request.</summary>
     public void EntryNotSent(string requestId)
     {
         if (!Enabled || !_owned.Remove(requestId)) return;

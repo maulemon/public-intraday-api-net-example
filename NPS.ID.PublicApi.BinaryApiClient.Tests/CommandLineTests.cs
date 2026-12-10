@@ -97,4 +97,31 @@ public class CommandLineTests
         Assert.True(Guid.TryParse(returned, out _));
         Assert.Equal(returned, entry.Orders[0].ClientOrderId);
     }
+
+    [Fact]
+    public void ExpireAt_is_sent_unrounded_and_implies_gtd()
+    {
+        var entry = Builder().BuildOrderEntry(CommandLine.ParseOverrides([.. Base, "expireAt=1700000000123"]), out _);
+        Assert.Equal(NPS.Intraday.Edge.Trading.V2.OrderTimeInForce.Gtd, entry.Orders[0].TimeInForce);
+        Assert.Equal(1700000000123, entry.Orders[0].ExpireTimeMs);
+    }
+
+    [Fact]
+    public void ExpireAt_iso_utc_and_past_values_pass_through()
+    {
+        var entry = Builder().BuildOrderEntry(CommandLine.ParseOverrides([.. Base, "expireAt=2020-01-02T03:04:05.678Z", "tif=gtd"]), out _);
+        Assert.Equal(new DateTimeOffset(2020, 1, 2, 3, 4, 5, 678, TimeSpan.Zero).ToUnixTimeMilliseconds(), entry.Orders[0].ExpireTimeMs);
+        Assert.Throws<CommandException>(() => Builder().BuildOrderEntry(CommandLine.ParseOverrides([.. Base, "expireAt=soon"]), out _));
+    }
+
+    [Fact]
+    public void Expire_stays_rounded_and_nonpositive_needs_force()
+    {
+        var entry = Builder().BuildOrderEntry(CommandLine.ParseOverrides([.. Base, "expire=7"]), out _);
+        Assert.Equal(0, entry.Orders[0].ExpireTimeMs % 300000);
+        Assert.Throws<CommandException>(() => Builder().BuildOrderEntry(CommandLine.ParseOverrides([.. Base, "expire=0"]), out _));
+        Assert.Throws<CommandException>(() => Builder().BuildOrderEntry(CommandLine.ParseOverrides([.. Base, "expire=-5"]), out _));
+        var forced = Builder().BuildOrderEntry(CommandLine.ParseOverrides([.. Base, "expire=-5"]), out _, force: true);
+        Assert.True(forced.Orders[0].ExpireTimeMs < DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+    }
 }
