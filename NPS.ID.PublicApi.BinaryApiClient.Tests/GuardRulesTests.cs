@@ -107,6 +107,23 @@ public class GuardRulesTests
     [InlineData(OrderTimeInForce.Gfs)]
     public void Tif(OrderTimeInForce tif) => Assert.Equal("tif", Rule(Buy() with { Tif = tif }, Context()));
 
+    [Fact] public void Client_order_id_empty() => Assert.Equal("client-order-id", Rule(Buy() with { ClientOrderId = "" }, Context()));
+
+    [Theory]
+    [InlineData("  ")]
+    [InlineData("abc")]
+    public void Client_order_id_populated_passes(string id) => Assert.Equal("ok", Rule(Buy() with { ClientOrderId = id }, Context()));
+
+    [Fact] public void Client_order_id_empty_is_bypassed_by_force()
+    {
+        var v = GuardRules.Evaluate(Buy() with { ClientOrderId = "" }, Settings(s => s.AllowForce = true), Context(), force: true);
+        Assert.Equal("ok", v.Rule);
+        Assert.Equal("client-order-id", v.Bypassed);
+    }
+
+    [Fact] public void Client_order_id_rule_comes_right_after_portfolio() =>
+        Assert.Equal("portfolio", Rule(Buy() with { ClientOrderId = "", Portfolio = "OTHER" }, Context()));
+
     [Fact] public void Expire_missing() => Assert.Equal("expire", Rule(Buy() with { ExpireTimeMs = null }, Context()));
 
     [Theory]

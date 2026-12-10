@@ -5,10 +5,10 @@ using PmdMarketType = NPS.Intraday.Edge.PMD.V2.MarketType;
 
 namespace NPS.ID.PublicApi.BinaryApiClient.Trading;
 
-/// <summary>An order or modify as the guard sees it (the values after the command). <c>TargetPortfolio</c>: the portfolio of a <c>cross</c> target, when known.</summary>
+/// <summary>An order or modify as the guard sees it (the values after the command). <c>TargetPortfolio</c>: the portfolio of a <c>cross</c> target, when known. <c>ClientOrderId</c>: set for <c>order</c> only (null = not checked).</summary>
 public sealed record GuardRequest(
     string Cmd, MarketType Market, int Area, long ContractId, OrderSide Side, long Price, long Quantity,
-    OrderTimeInForce Tif, long? ExpireTimeMs, string Portfolio, long? OrderId = null, string? TargetPortfolio = null);
+    OrderTimeInForce Tif, long? ExpireTimeMs, string Portfolio, long? OrderId = null, string? TargetPortfolio = null, string? ClientOrderId = null);
 
 /// <summary>Everything the rules look at besides the request.</summary>
 public sealed record GuardContext(
@@ -90,6 +90,8 @@ public static class GuardRules
             return No("market-area", $"{market} area {r.Area} is not in Allowed");
         if (!s.Portfolios.Contains(r.Portfolio, StringComparer.Ordinal))
             return No("portfolio", "portfolio is not in Portfolios");
+        if (r.ClientOrderId == "") // only "": a whitespace id counts as populated; NP wants a unique, always populated id
+            return No("client-order-id", "empty client order id");
 
         if (c.Contract is null) return No("contract-state", $"contract {r.ContractId} is not in the contract cache (csub?)");
         var areaState = c.Contract.DeliveryAreaStates.FirstOrDefault(a => a.DeliveryAreaId == r.Area);

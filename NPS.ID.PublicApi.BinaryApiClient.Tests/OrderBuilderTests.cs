@@ -73,6 +73,17 @@ public class OrderBuilderTests
     }
 
     [Fact]
+    public void DefaultAndGeneratedClientIdsAreNeverEmpty()
+    {
+        Assert.NotEmpty(Entry(Full).Orders[0].ClientOrderId);
+        Builder().BuildBatch(BatchBuilder.Parse(CommandLine.Split($"n=3 {Full}")), out var noPrefix);
+        Builder().BuildBatch(BatchBuilder.Parse(CommandLine.Split($"n=3 clientOrderId=T {Full}")), out var prefixed);
+        Assert.All(noPrefix.Concat(prefixed), id => Assert.NotEmpty(id));
+        var c = CrossBuilder.Overrides(CrossBuilder.FromBook(1, 8, NPS.Intraday.Edge.PMD.V2.MarketType.Local, 5, true, 10, 1), new Dictionary<string, string> { ["portfolio"] = "PF" }, new ConfigurationCache(), []);
+        Assert.False(c.ContainsKey("clientOrderId")); // so BuildOrderEntry gives a GUID
+    }
+
+    [Fact]
     public void BatchAcceptsGeneratorAndCommonKeys()
     {
         var g = Builder().BuildBatch(BatchBuilder.Parse(CommandLine.Split($"n=4 invalid=25% invalid.qty=0 rejectPartially=false clientOrderId=T {Full} qty=5")), out var ids);

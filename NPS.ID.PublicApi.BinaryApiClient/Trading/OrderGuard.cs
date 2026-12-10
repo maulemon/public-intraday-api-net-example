@@ -82,7 +82,7 @@ public sealed class OrderGuard
         {
             var o = entry.Orders[i];
             var request = new GuardRequest("order", entry.MarketType, o.DeliveryAreaId, o.ContractIds.FirstOrDefault(), o.Side,
-                o.UnitPrice, o.Quantity, o.TimeInForce, o.HasExpireTimeMs ? o.ExpireTimeMs : null, o.PortfolioId);
+                o.UnitPrice, o.Quantity, o.TimeInForce, o.HasExpireTimeMs ? o.ExpireTimeMs : null, o.PortfolioId, ClientOrderId: o.ClientOrderId);
             Check(request, ours: true, force, extra: i);
         }
     }
