@@ -56,7 +56,7 @@ app.MapPost("/connect/token", () =>
 app.Map("/api/v2/{sessionId}", ctx => state.HandleWebSocketAsync(ctx, trading: false));
 app.Map("/trd/api/v2/{sessionId}", ctx => state.HandleWebSocketAsync(ctx, trading: true));
 
-app.MapMethods("/ctl/{*command}", ["GET", "POST"], (string command) => state.Control(command));
+app.MapMethods("/ctl/{*command}", ["GET", "POST"], (string command, HttpRequest req) => state.Control(command, req.Query));
 
 Console.WriteLine($"FakePmdServer on http://127.0.0.1:{port}  heartbeat={heartbeatMs} ms  expires_in={expiresIn} s" +
                   $"  ghost={ghostSeconds} s{(ghostSameSessionReleases ? " (same sessionId releases)" : "")}{(otherUserOer ? "  other-user-oer" : "")}" +
@@ -140,7 +140,7 @@ internal sealed class FakeState(int heartbeatMs, int expiresIn)
 
     // ---------------------------------------------------------------- control
 
-    public IResult Control(string command)
+    public IResult Control(string command, IQueryCollection? query = null)
     {
         var parts = command.Split('/', StringSplitOptions.RemoveEmptyEntries);
         var name = parts.FirstOrDefault()?.ToLowerInvariant();
@@ -177,7 +177,7 @@ internal sealed class FakeState(int heartbeatMs, int expiresIn)
                     return Results.Text($"abort-existing {(AbortExistingEndpoints.Count == 0 ? "none" : string.Join(',', AbortExistingEndpoints))}");
                 }
             case "other-oer":
-                var pushed = PushOtherUserOrder(null);
+                var pushed = PushOtherUserOrder(null, query);
                 return Results.Text($"other-user order {pushed}");
             case "trade":
                 if (!long.TryParse(arg, out var tradeOrderId)) throw Usage("trade/<orderId>");
@@ -396,16 +396,21 @@ internal sealed class FakeState(int heartbeatMs, int expiresIn)
     }
 
     /// <summary>Pushes one ADDED report of another user (a copy of <paramref name="like"/>'s contract/area/portfolio, or defaults).</summary>
-    public string PushOtherUserOrder(Trd.OrderExecutionReport? like)
+    public string PushOtherUserOrder(Trd.OrderExecutionReport? like, IQueryCollection? q = null)
     {
+        // ctl/other-oer?portfolio=&market=LOCAL|XBID&area=&contract=&side=buy|sell&price=&qty= override the defaults.
+        string? Q(string k) => q is not null && q.TryGetValue(k, out var v) && v.Count > 0 && v[0] != "" ? v[0] : null;
+        var market = Q("market") is { } m ? Enum.Parse<Trd.MarketType>(m, true) : like?.MarketType ?? Trd.MarketType.Local;
         var order = new Trd.Order
         {
-            ClientOrderId = "other-" + Guid.NewGuid().ToString("N")[..12], PortfolioId = like?.PortfolioId ?? "FAKE-PF",
-            DeliveryAreaId = like?.DeliveryAreaId ?? 8, ContractIds = { like?.ContractId ?? 1001 }, Type = Trd.OrderType.Limit,
-            Side = Trd.OrderSide.Sell, Quantity = 500, UnitPrice = 99000, State = Trd.OrderEntryState.Acti,
+            ClientOrderId = "other-" + Guid.NewGuid().ToString("N")[..12], PortfolioId = Q("portfolio") ?? like?.PortfolioId ?? "FAKE-PF",
+            DeliveryAreaId = Q("area") is { } a ? int.Parse(a) : like?.DeliveryAreaId ?? 8,
+            ContractIds = { Q("contract") is { } c ? long.Parse(c) : like?.ContractId ?? 1001 }, Type = Trd.OrderType.Limit,
+            Side = Q("side") is { } sd ? Enum.Parse<Trd.OrderSide>(sd, true) : Trd.OrderSide.Sell,
+            Quantity = Q("qty") is { } qt ? long.Parse(qt) : 500, UnitPrice = Q("price") is { } pr ? long.Parse(pr) : 99000, State = Trd.OrderEntryState.Acti,
             TimeInForce = Trd.OrderTimeInForce.Gfs, Text = "colleague order",
         };
-        var r = Added(like?.MarketType ?? Trd.MarketType.Local, order, OtherUser);
+        var r = Added(market, order, OtherUser);
         BroadcastOer(r);
         Log($"other-user order {r.OrderId} ({OtherUser}) client_order_id={r.ClientOrderId}");
         return $"{r.OrderId}";
@@ -809,7 +814,15 @@ internal sealed class FakeState(int heartbeatMs, int expiresIn)
                             lock (_lvAreas) if (!_lvAreas.Contains(area)) _lvAreas.Add(area);
                             lock (_revisions) _revisions[area] = 1;
                             var book = new LocalView { MarketType = MarketType.Local, ContractId = 1001, RevisionNo = 1 };
-                            await SendPmd(new ServerFrame { LocalView = new LocalViewPayload { IsSnapshot = true, DeliveryAreaId = area, LocalViews = { book } } });
+                            var payload = new LocalViewPayload { IsSnapshot = true, DeliveryAreaId = area, LocalViews = { book } };
+                            if (area is 8 or 9) // XBID contract 1005: one bid 4000, one ask 6000 (cents), so normal prices pass the guard's distance rule
+                            {
+                                var xbid = new LocalView { MarketType = MarketType.Xbid, ContractId = 1005, RevisionNo = 1 };
+                                xbid.BuyOrders.Add(new Order { OrderId = Interlocked.Increment(ref _orderId), Price = 4000, Quantity = 1000, CreatedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
+                                xbid.SellOrders.Add(new Order { OrderId = Interlocked.Increment(ref _orderId), Price = 6000, Quantity = 1000, CreatedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
+                                payload.LocalViews.Add(xbid);
+                            }
+                            await SendPmd(new ServerFrame { LocalView = payload });
                         }
                         break;
                 }

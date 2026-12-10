@@ -68,7 +68,7 @@ Only what the client's order guard needs; no matching engine:
   | `portfolio_id` missing or empty | `MISSING_REQUIRED_FIELD` |
 
 - Modify (price and/or quantity) → `USER_MODIFIED` on the **same** order id, revision + 1. Deactivate → state HIBE, `USER_HIBERNATED`. Unknown order → ack with `ORDER_ERROR_CODE_ITEM_NOT_FOUND`.
-- `ctl/trade/<orderId>` sends one private trade (completed, one leg referencing the order) to every private-trade subscriber; `ctl/other-oer` pushes one other-user ADDED report on demand.
+- `ctl/trade/<orderId>` sends one private trade (completed, one leg referencing the order) to every private-trade subscriber; `ctl/other-oer` pushes one other-user ADDED report on demand (query parameters in the table below). The local view snapshot of areas 8 and 9 also carries a book for XBID contract 1005 with one bid (4000) and one ask (6000), so guarded prices in normal range pass the distance rule.
 
 ## Point the client at it
 
@@ -118,7 +118,7 @@ curl -X POST localhost:5099/ctl/trade/9000001
 | `ghost-same-session/on`, `…/off` | Same as `--ghost-same-session-releases` |
 | `abort-existing/<pmd,trd\|none>` | Endpoints that honour `abortExisting=true` (same as `--abort-existing`) |
 | `trade/<orderId>` | One private trade for that order to every private-trade subscriber (test hook for the client's guard) |
-| `other-oer` | One ADDED report of another user to every OER subscriber |
+| `other-oer` | One ADDED report of another user to every OER subscriber. Optional query `portfolio market=LOCAL\|XBID area contract side=buy\|sell price qty` (defaults: FAKE-PF, LOCAL, area 8, contract 1001, sell, 99000, 500), e.g. `ctl/other-oer?portfolio=N03263-24&market=XBID&area=8&contract=1005` |
 | `stats` | JSON: SSO requests, upgrades, active sessions, frames received by type, `token_refresh` lines with timestamps, ghost state, orders, modes (incl. `abortExisting`) |
 | `log[/<n>]` | The last n log lines (default 200) |
 | `reset` | Zeroes the counters |
