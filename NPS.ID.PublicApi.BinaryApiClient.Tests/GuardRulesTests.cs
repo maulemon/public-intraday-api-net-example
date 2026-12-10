@@ -107,10 +107,13 @@ public class GuardRulesTests
     [InlineData(OrderTimeInForce.Gfs)]
     public void Tif(OrderTimeInForce tif) => Assert.Equal("tif", Rule(Buy() with { Tif = tif }, Context()));
 
-    [Fact] public void Client_order_id_empty() => Assert.Equal("client-order-id", Rule(Buy() with { ClientOrderId = "" }, Context()));
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")] // NP TEST rejects a whitespace-only id as MISSING_REQUIRED_FIELD (PDT4)
+    public void Client_order_id_empty(string id) => Assert.Equal("client-order-id", Rule(Buy() with { ClientOrderId = id }, Context()));
 
     [Theory]
-    [InlineData("  ")]
+    [InlineData(" a ")]
     [InlineData("abc")]
     public void Client_order_id_populated_passes(string id) => Assert.Equal("ok", Rule(Buy() with { ClientOrderId = id }, Context()));
 

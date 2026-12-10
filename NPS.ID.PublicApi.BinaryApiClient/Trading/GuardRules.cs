@@ -90,7 +90,7 @@ public static class GuardRules
             return No("market-area", $"{market} area {r.Area} is not in Allowed");
         if (!s.Portfolios.Contains(r.Portfolio, StringComparer.Ordinal))
             return No("portfolio", "portfolio is not in Portfolios");
-        if (r.ClientOrderId == "") // only "": a whitespace id counts as populated; NP wants a unique, always populated id
+        if (r.ClientOrderId is not null && string.IsNullOrWhiteSpace(r.ClientOrderId)) // NP rejects "" and whitespace-only ids (MISSING_REQUIRED_FIELD)
             return No("client-order-id", "empty client order id");
 
         if (c.Contract is null) return No("contract-state", $"contract {r.ContractId} is not in the contract cache (csub?)");

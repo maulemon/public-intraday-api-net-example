@@ -36,8 +36,8 @@ $B status                                  # connected? warnings empty? lastSeq,
 $B exec cfgsub ; $B exec oersub ; $B exec ptsub ; $B exec csub ; $B exec lvsub 8 9
 $B exec mark PDT1 start: <goal>
 $B localview area=8 contract=<id>         # the book of the contract: <p> comes from here, at a distance that meets the guard
-$B exec order side=buy qty=100 price=<p> contract=<id> tif=GTD expire=30 portfolio=N03263-16 area=8 market=xbid 'clientOrderId="  "'      # two spaces count as populated
-$B exec batch n=20 invalid=10% force clientOrderId=T1 qty=10 price=<p> contract=<id> tif=GTD expire=30 portfolio=N03263-16 area=8 market=xbid
+$B exec order side=buy qty=100 price=<p> contract=<id> tif=GTD expire=30 portfolio=N03263-16 area=8 market=xbid 'clientOrderId=T1-a/b#c'     # verbatim; use a new id every time
+$B exec batch n=20 invalid=10% force clientOrderId=T1 qty=100 price=<p> contract=<id> tif=GTD expire=30 portfolio=N03263-16 area=8 market=xbid
 $B exec deac <foreignOrderId> portfolio=N03263-24 market=xbid foreign=yes
 $B exec cross <targetOrderId>               # check the [CROSS] line against the book first
 $B events after=<cursor> clientOrderId=T1-003 wait=10     # the frames of one order
@@ -60,25 +60,27 @@ The tokenizer and `bapi.sh` quoting are in [commands](commands.md) (Quoting). In
 | Client order id | `bapi.sh` | `.scn` |
 |---|---|---|
 | empty `""` (needs `force`) | `$B exec order 'clientOrderId=""' force …` | `exec order clientOrderId="" force …` |
-| two spaces | `$B exec order 'clientOrderId="  "' …` | `exec order clientOrderId="  " …` |
+| two spaces (needs `force`) | `$B exec order 'clientOrderId="  "' force …` | `exec order clientOrderId="  " force …` |
 | `abc/1#x` | `$B exec order 'clientOrderId=abc/1#x' …` | `exec order clientOrderId=abc/1#x …` |
 | find the empty id | `$B events 'clientOrderId='` | `wait-for conn=TRD clientOrderId="" timeout=10` |
 | find `abc/1#x` | `$B events 'clientOrderId=abc/1#x'` | `assert events conn=TRD clientOrderId=abc/1#x >= 1` |
 
-Under the guard an empty id is refused as `client-order-id` unless `force`, because NP wants a unique, always populated id. With `force` NP TEST rejects it (`MISSING_REQUIRED_FIELD`, "Missing client order id"), so the forced empty id is only for testing that answer. `bapi.sh events` takes `key=value` arguments: `clientOrderId=` (empty) is the empty id. `text=` sends an empty text.
+Under the guard an empty or whitespace-only id is refused as `client-order-id` unless `force`, because NP wants a unique, always populated id. With `force` NP TEST rejects both (`MISSING_REQUIRED_FIELD`, "Missing client order id"), so the forced id is only for testing that answer. NP accepts `/ # ? \` in an id and echoes it exactly, refuses non-ASCII (`NON_ASCII_CHARACTERS_NOT_ALLOWED`) and more than 40 characters (`FIELD_LENGTH_INVALID`). `text` may be at most 125 characters (`FIELD_OUT_OF_RANGE` "Text field out of range" from 126). `bapi.sh events` takes `key=value` arguments: `clientOrderId=` (empty) is the empty id. `text=` sends an empty text.
 
 Scenario example:
 
 ```text
 id: PDT2
 title: batch with 10 percent invalid orders, then cleanup
-exec batch n=10 invalid=10% force clientOrderId=${prefix} qty=10 price=${price} contract=${contract} tif=GTD expire=30 portfolio=N03263-16 area=8 market=xbid
+exec batch n=10 invalid=10% force clientOrderId=${prefix} qty=100 price=${price} contract=${contract} tif=GTD expire=30 portfolio=N03263-16 area=8 market=xbid
 wait-for conn=TRD type=trading_ack count=1 timeout=15
 assert events conn=TRD clientOrderId=${prefix}-000 >= 1
 exec trading cleanup
 ```
 
-Our orders carry `[bapi <request id>.<index>]` in their label (`text`) unless `text=` is given. On NP (a PENDING ack without an order id) ownership comes from the execution report: by that label, a unique client order id, or the order fields ([commands](commands.md)). NP echoes the label in the report and enforces unique, non-empty client order ids (also against hibernated and deleted orders), so on NP an order of ours is recognised by its client order id. A reused id gets a PENDING ack and then a second ack REJECTED `ILLEGAL_FIELD`; use a new id every time.
+Our orders carry `[bapi <request id>.<index>]` in their label (`text`) unless `text=` is given. On NP (a PENDING ack without an order id) ownership comes from the execution report: by that label, a unique client order id, or the order fields ([commands](commands.md)). NP echoes the label in the report and enforces unique, non-empty client order ids for the user across portfolios (also against hibernated and deleted orders), so on NP an order of ours is recognised by its client order id. A reused id gets a PENDING ack and then a second ack REJECTED `ILLEGAL_FIELD`; use a new id every time.
+
+Seen on NP TEST (PDT4): `qty=10` (0.01 MW) is rejected ("Lot size (quantity) out of range"); `qty=100` (0.1 MW) works. A batch without `rejectPartially` behaves as `false` (all REJECTED); a 100-order entry is answered in one ack frame, in entry order. A deactivate may name the order by `clientOrderId` alone (hand-built ref); deactivating a HIBE order gives a new HIBE revision, a deleted one `ITEM_NOT_FOUND`.
 
 ### Reading the result
 
@@ -87,7 +89,7 @@ Our orders carry `[bapi <request id>.<index>]` in their label (`text`) unless `t
 
 ### Guard order of checks (pdtest)
 
-- Per order the guard checks, in this order: `tripped`, `test-host`, `not-ours`, `market-area`, `portfolio`, `client-order-id` (an empty `""` id of an `order` or batch order; a whitespace id counts as populated; `force` bypasses it), `contract-state`, `lead-time`, `quantity`, `tif`, `expire`, `book-unknown`, `distance`, `self-cross`, then the limits. The first failing rule is reported.
+- Per order the guard checks, in this order: `tripped`, `test-host`, `not-ours`, `market-area`, `portfolio`, `client-order-id` (an empty or whitespace-only id of an `order` or batch order, which NP rejects as `MISSING_REQUIRED_FIELD`; `force` bypasses it), `contract-state`, `lead-time`, `quantity`, `tif`, `expire`, `book-unknown`, `distance`, `self-cross`, then the limits. The first failing rule is reported.
 - A `batch` checks its orders one after another and stops at the first refusal. A valid first order that would cross one of our resting opposite orders therefore refuses the whole batch as `self-cross`, before the invalid order's `quantity` is reached. Run `trading cleanup` between such tests, or pick the side and price accordingly.
 - With an empty opposite side the bounds apply instead of the distance rule. The pdtest profile sets neither, so the defaults hold: a buy needs `price <= EmptyBookMaxBuy` (0), and a sell is refused (`EmptyBookMinSell` is `long.MaxValue`).
 - `cross` without `portfolio=` takes the portfolio from the configuration: `cfgsub` must have answered first.
