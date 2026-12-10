@@ -8,7 +8,7 @@ public static class TradingCommands
     /// <summary>Commands that are trading commands by name alone (<c>trading …</c> included).</summary>
     public static readonly IReadOnlySet<string> Names = new HashSet<string>
     {
-        "order", "batch", "modify", "deac", "badorder", "badmodify",
+        "order", "batch", "cross", "modify", "deac", "badorder", "badmodify",
         "oersub", "oerunsub", "ptsub", "ptunsub", "cfgsub", "cfgunsub", "tlsub", "tlunsub",
         "trading",
     };

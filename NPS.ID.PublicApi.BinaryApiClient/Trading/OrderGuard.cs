@@ -14,6 +14,7 @@ namespace NPS.ID.PublicApi.BinaryApiClient.Trading;
 /// Off by default; when off nothing here changes the client's behaviour.
 /// <list type="bullet">
 /// <item><c>guard.order-allowed</c> / <c>guard.order-refused</c>: every check (conn ALL); <c>guard.order-forced</c> instead of allowed for a <c>force</c> command (<c>bypassed</c> = the rule that would have refused, or <c>none</c>; <c>guard: "off"</c> when the guard is off)</item>
+/// <item><c>guard.foreign-action</c> (<c>cmd</c> deac / modify / cross) and <c>guard.cross-fill</c> (a fill of a <c>cross</c> order, which does not trip)</item>
 /// <item><c>guard.tripped</c> <c>{reason}</c>: a private trade or fill on one of our orders, <c>trading trip</c>, or <c>control/STOP</c></item>
 /// <item><c>guard.cleanup</c> <c>{deactivated, stillActive}</c>: our active orders deactivated</item>
 /// </list>
@@ -84,6 +85,37 @@ public sealed class OrderGuard
                 o.UnitPrice, o.Quantity, o.TimeInForce, o.HasExpireTimeMs ? o.ExpireTimeMs : null, o.PortfolioId);
             Check(request, ours: true, force, extra: i);
         }
+    }
+
+    /// <summary>The configured <c>Guard:Portfolios</c> (the default portfolio of <c>cross</c>).</summary>
+    public IReadOnlyList<string> Portfolios => _settings.Portfolios;
+
+    /// <summary>
+    /// Checks a <c>cross</c> entry (R5, P2, P4, P6) for <paramref name="target"/>; throws when refused. The test host is checked
+    /// even when the guard is off or RequireTestHost is false. Records <c>guard.foreign-action</c> (<c>cmd: "cross"</c>) when allowed.
+    /// </summary>
+    public void CheckCross(OrderEntry entry, CrossTarget target, bool force = false)
+    {
+        var o = entry.Orders[0];
+        var ours = target.FromCache ? _trading.Orders.All.FirstOrDefault(x => x.OrderId == target.OrderId) is { } oer && IsOurs(oer)
+            : _owned.IsOurLeg(target.Market, target.OrderId, null);
+        var data = new Dictionary<string, object?>
+        {
+            ["cmd"] = "cross", ["orderId"] = target.OrderId, ["portfolio"] = target.Portfolio, ["market"] = GuardRules.MarketName(entry.MarketType),
+            ["cached"] = target.FromCache, ["ours"] = ours,
+        };
+        if (!Enabled)
+        {
+            if (!_tradingHost.Contains(".test.", StringComparison.OrdinalIgnoreCase))
+                throw Refuse("cross", "test-host", "the Trading host does not contain '.test.' (cross runs on the test host only, also with the guard off)");
+            RecordForceOff("cross", force);
+            data["guard"] = "off";
+            _recorder.RecordControl(FrameRecorder.AllConnections, "guard.foreign-action", null, data);
+            return;
+        }
+        var request = new GuardRequest("cross", entry.MarketType, o.DeliveryAreaId, o.ContractIds.FirstOrDefault(), o.Side, o.UnitPrice, o.Quantity,
+            o.TimeInForce, null, o.PortfolioId, target.OrderId, target.Portfolio);
+        Check(request, ours, force, foreign: data);
     }
 
     /// <summary>Checks a modify of a cached order (the new price/quantity); throws when refused. No-op when disabled.</summary>
@@ -228,11 +260,11 @@ public sealed class OrderGuard
     // -------------------------------------------------------------------------
 
     /// <summary>Called just before an order entry goes out: its request is ours from now on (an ack may arrive at once).</summary>
-    public void EntrySending(OrderEntry entry, string requestId)
+    public void EntrySending(OrderEntry entry, string requestId, bool cross = false)
     {
         if (!Enabled) return;
         Interlocked.Add(ref _entries, entry.Orders.Count); // the entry limit counts orders
-        _owned.Add(requestId, entry.MarketType, entry.Orders.Select(o => (o.PortfolioId, o.ClientOrderId)).ToList(), DateTime.UtcNow);
+        _owned.Add(requestId, entry.MarketType, entry.Orders.Select(o => (o.PortfolioId, o.ClientOrderId)).ToList(), DateTime.UtcNow, cross);
     }
 
     /// <summary>The send did not happen (the send returned false): forget the request.</summary>
@@ -272,7 +304,10 @@ public sealed class OrderGuard
             _owned.ReportSeen(r);
             var fill = r.Action is OrderAction.PartialExecution or OrderAction.FullExecution
                        || (r.HasRemainingQuantity && r.RemainingQuantity < r.Quantity);
-            if (fill) Trip($"fill on our order {r.OrderId} ({r.Action})");
+            if (!fill) continue;
+            // P6: a fill of an order entered by `cross` is the point of the command, so it does not trip.
+            if (_owned.IsCross(r)) _recorder.RecordControl(FrameRecorder.AllConnections, "guard.cross-fill", null, new { orderId = r.OrderId, action = r.Action.ToString() });
+            else Trip($"fill on our order {r.OrderId} ({r.Action})");
         }
     }
 
@@ -281,7 +316,11 @@ public sealed class OrderGuard
         foreach (var t in payload.PrivateTrades)
         foreach (var leg in t.Legs)
         {
-            if (_owned.IsOurLeg(t.MarketType, leg.HasRefOrderId ? leg.RefOrderId : null, leg.HasClientOrderId ? leg.ClientOrderId : null)) Trip($"private trade {t.TradeId} on our order {leg.RefOrderId}");
+            long? refId = leg.HasRefOrderId ? leg.RefOrderId : null;
+            var clientId = leg.HasClientOrderId ? leg.ClientOrderId : null;
+            if (!_owned.IsOurLeg(t.MarketType, refId, clientId)) continue;
+            if (_owned.IsCrossLeg(t.MarketType, refId, clientId)) _recorder.RecordControl(FrameRecorder.AllConnections, "guard.cross-fill", null, new { tradeId = t.TradeId, orderId = refId });
+            else Trip($"private trade {t.TradeId} on our order {leg.RefOrderId}");
         }
     }
 

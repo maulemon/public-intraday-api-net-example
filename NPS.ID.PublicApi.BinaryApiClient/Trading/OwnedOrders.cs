@@ -24,20 +24,26 @@ public sealed class OwnedOrders
     private readonly HashSet<(MarketType, long)> _orderIds = [];
     private readonly Dictionary<string, int> _clientIdUses = new();
     private readonly Dictionary<(string, int), Pending> _pending = new();
+    // Orders entered by `cross` (P6): the requests, and their order ids once known (ack, or a report matched before the ack).
+    private readonly HashSet<string> _crossRequests = [];
+    private readonly HashSet<(MarketType, long)> _crossOrderIds = [];
 
     /// <summary>Records a sent one-order entry (before its ack).</summary>
     public void Add(string requestId, MarketType market, string portfolio, string clientOrderId, DateTime sentAt) =>
         Add(requestId, market, [(portfolio, clientOrderId)], sentAt);
 
     /// <summary>Records a sent entry: one slot per order (portfolio, client order id), in order.</summary>
-    public void Add(string requestId, MarketType market, IReadOnlyList<(string Portfolio, string ClientOrderId)> orders, DateTime sentAt)
+    public void Add(string requestId, MarketType market, IReadOnlyList<(string Portfolio, string ClientOrderId)> orders, DateTime sentAt, bool cross = false)
     {
         lock (_lock)
+        {
+            if (cross) _crossRequests.Add(requestId);
             for (var i = 0; i < orders.Count; i++)
             {
                 _clientIdUses[orders[i].ClientOrderId] = _clientIdUses.GetValueOrDefault(orders[i].ClientOrderId) + 1;
                 _pending[(requestId, i)] = new Pending(requestId, i, market, orders[i].Portfolio, orders[i].ClientOrderId, sentAt, null);
             }
+        }
     }
 
     /// <summary>Forgets every order of a request whose send failed. Returns how many there were (0 = not registered).</summary>
@@ -46,6 +52,7 @@ public sealed class OwnedOrders
         lock (_lock)
         {
             var slots = _pending.Values.Where(p => p.RequestId == requestId).ToList();
+            _crossRequests.Remove(requestId);
             foreach (var p in slots)
             {
                 Drop(p);
@@ -96,6 +103,7 @@ public sealed class OwnedOrders
                 }
                 if (a.State != OrderAckState.Pending || !a.HasOrderId) continue;
                 _orderIds.Add((slots[0].Market, a.OrderId));
+                if (_crossRequests.Contains(requestId)) _crossOrderIds.Add((slots[0].Market, a.OrderId));
                 if (slot is not null && _pending.ContainsKey((slot.RequestId, slot.Index)))
                     _pending[(slot.RequestId, slot.Index)] = slot with { OrderId = a.OrderId };
             }
@@ -123,6 +131,29 @@ public sealed class OwnedOrders
             return (refOrderId is { } id && _orderIds.Contains((market, id))) || UniqueClientId(clientOrderId);
     }
 
+    /// <summary>
+    /// The report is of an order entered by <c>cross</c>, by order id from its own ack (<c>OrderId</c>, <c>OriginalOrderId</c>,
+    /// <c>PreviousOrderId</c>: a modified, resting cross keeps its exemption through its predecessors). Only before the ack:
+    /// by a client order id that is non-empty, unique among our entries and that of an unacked cross entry. Never by a client id alone afterwards.
+    /// </summary>
+    public bool IsCross(OrderExecutionReport r)
+    {
+        lock (_lock)
+            return _crossOrderIds.Contains((r.MarketType, r.OrderId)) || _crossOrderIds.Contains((r.MarketType, r.OriginalOrderId))
+                   || (r.HasPreviousOrderId && _crossOrderIds.Contains((r.MarketType, r.PreviousOrderId)))
+                   || UnackedCrossClientId(r.ClientOrderId);
+    }
+
+    /// <summary>A private-trade leg of an order entered by <c>cross</c> (same rules as <see cref="IsCross"/>).</summary>
+    public bool IsCrossLeg(MarketType market, long? refOrderId, string? clientOrderId)
+    {
+        lock (_lock)
+            return (refOrderId is { } id && _crossOrderIds.Contains((market, id))) || UnackedCrossClientId(clientOrderId);
+    }
+
+    private bool UnackedCrossClientId(string? id) =>
+        UniqueClientId(id) && _pending.Values.Any(p => p.OrderId is null && p.ClientOrderId == id && _crossRequests.Contains(p.RequestId));
+
     /// <summary>An execution report of one of our orders arrived: its entry is no longer pending.</summary>
     public void ReportSeen(OrderExecutionReport r)
     {
@@ -130,8 +161,13 @@ public sealed class OwnedOrders
         {
             var unique = UniqueClientId(r.ClientOrderId);
             foreach (var p in _pending.Values.ToList())
+            {
+                // A report that arrives before the ack of a cross entry fixes its order id as cross, since the entry is dropped just below.
+                if (p.OrderId is null && unique && p.ClientOrderId == r.ClientOrderId && _crossRequests.Contains(p.RequestId))
+                    _crossOrderIds.Add((r.MarketType, r.OrderId));
                 if (p.OrderId == r.OrderId || p.OrderId == r.OriginalOrderId || (p.OrderId is null && unique && p.ClientOrderId == r.ClientOrderId))
                     Drop(p);
+            }
         }
     }
 

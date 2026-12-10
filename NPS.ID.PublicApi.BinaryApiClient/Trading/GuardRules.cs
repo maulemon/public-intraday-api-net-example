@@ -5,10 +5,10 @@ using PmdMarketType = NPS.Intraday.Edge.PMD.V2.MarketType;
 
 namespace NPS.ID.PublicApi.BinaryApiClient.Trading;
 
-/// <summary>An order or modify as the guard sees it (the values after the command).</summary>
+/// <summary>An order or modify as the guard sees it (the values after the command). <c>TargetPortfolio</c>: the portfolio of a <c>cross</c> target, when known.</summary>
 public sealed record GuardRequest(
     string Cmd, MarketType Market, int Area, long ContractId, OrderSide Side, long Price, long Quantity,
-    OrderTimeInForce Tif, long? ExpireTimeMs, string Portfolio, long? OrderId = null);
+    OrderTimeInForce Tif, long? ExpireTimeMs, string Portfolio, long? OrderId = null, string? TargetPortfolio = null);
 
 /// <summary>Everything the rules look at besides the request.</summary>
 public sealed record GuardContext(
@@ -30,6 +30,7 @@ public static class GuardRules
     /// </summary>
     public static GuardVerdict Evaluate(GuardRequest r, TradingGuardSettings s, GuardContext c, bool force = false, bool foreign = false)
     {
+        if (r.Cmd == "cross") return EvaluateCross(r, s, c, force);
         if (foreign)
         {
             // foreign=yes (R4, P2-P4): not-ours is waived; AllowForeign, test host (even when RequireTestHost is off) and portfolio are required.
@@ -51,9 +52,31 @@ public static class GuardRules
         return new("ok", null, normal.Allowed ? "none" : normal.Rule);
     }
 
+    /// <summary>
+    /// <c>cross</c> (R5, P2, P4): <c>tripped</c> and the test host (even when RequireTestHost is off) always; a target that is not ours
+    /// (<c>c.Ours</c> false) needs AllowForeign and a listed portfolio (<see cref="GuardRequest.TargetPortfolio"/>, if known). Then the
+    /// normal rules except <c>tif</c>, <c>expire</c>, <c>distance</c> and <c>self-cross</c>; with <paramref name="force"/> (AllowForce) the first refusal is only reported as <c>Bypassed</c>.
+    /// </summary>
+    private static GuardVerdict EvaluateCross(GuardRequest r, TradingGuardSettings s, GuardContext c, bool force)
+    {
+        if (c.Tripped) return new("tripped", "the guard tripped; no orders until restart");
+        if (!c.TradingHost.Contains(".test.", StringComparison.OrdinalIgnoreCase))
+            return new("test-host", "the Trading host does not contain '.test.'");
+        if (!c.Ours)
+        {
+            if (!s.AllowForeign) return new("foreign-not-allowed", "Trading:Guard:AllowForeign is false");
+            if (r.TargetPortfolio is { } tp && !s.Portfolios.Contains(tp, StringComparer.Ordinal))
+                return new("portfolio", "the target's portfolio is not in Portfolios");
+        }
+        if (force && !s.AllowForce) return new("force-not-allowed", "Trading:Guard:AllowForce is false");
+        var normal = EvaluateRules(r, s, c with { Ours = true });
+        return force ? new("ok", null, normal.Allowed ? "none" : normal.Rule) : normal;
+    }
+
     private static GuardVerdict EvaluateRules(GuardRequest r, TradingGuardSettings s, GuardContext c)
     {
         static GuardVerdict No(string rule, string detail) => new(rule, detail);
+        var cross = r.Cmd == "cross"; // no tif, expire, distance or self-cross rule for cross (R5)
         var market = MarketName(r.Market);
 
         if (c.Tripped) return No("tripped", "the guard tripped; no orders until restart");
@@ -80,20 +103,24 @@ public static class GuardRules
         if (r.Quantity <= 0 || r.Quantity > s.MaxQuantity)
             return No("quantity", $"quantity {r.Quantity} is not within 1..{s.MaxQuantity}");
 
-        var tif = TifName(r.Tif);
-        if (!s.AllowedTif.Contains(tif, StringComparer.OrdinalIgnoreCase))
-            return No("tif", $"time in force {tif} is not in AllowedTif");
+        if (!cross)
+        {
+            var tif = TifName(r.Tif);
+            if (!s.AllowedTif.Contains(tif, StringComparer.OrdinalIgnoreCase))
+                return No("tif", $"time in force {tif} is not in AllowedTif");
 
-        if (r.ExpireTimeMs is not { } expire)
-            return No("expire", "no expiry");
-        var expireIn = DateTimeOffset.FromUnixTimeMilliseconds(expire) - c.Now;
-        if (expireIn <= TimeSpan.Zero || expireIn > TimeSpan.FromMinutes(s.MaxExpireMinutes))
-            return No("expire", $"expiry in {expireIn.TotalMinutes:0.#} min, must be within 0..{s.MaxExpireMinutes} min");
+            if (r.ExpireTimeMs is not { } expire)
+                return No("expire", "no expiry");
+            var expireIn = DateTimeOffset.FromUnixTimeMilliseconds(expire) - c.Now;
+            if (expireIn <= TimeSpan.Zero || expireIn > TimeSpan.FromMinutes(s.MaxExpireMinutes))
+                return No("expire", $"expiry in {expireIn.TotalMinutes:0.#} min, must be within 0..{s.MaxExpireMinutes} min");
+        }
 
         if (!c.AreaKnown)
             return No("book-unknown", $"local view of area {r.Area} not known (lvsub {r.Area} and wait for its snapshot)");
 
-        if (r.Side == OrderSide.Buy)
+        if (cross) { /* no distance rule for cross */ }
+        else if (r.Side == OrderSide.Buy)
         {
             if (c.BestAsk is { } ask)
             {
@@ -119,11 +146,14 @@ public static class GuardRules
         }
 
         // Sees only orders already active or pending, not other orders of the same batch.
-        foreach (var own in c.OwnOppositePrices)
-            if (r.Side == OrderSide.Buy ? r.Price >= own : r.Price <= own)
-                return No("self-cross", $"would cross our own {(r.Side == OrderSide.Buy ? "sell" : "buy")} order at {own}");
+        if (!cross)
+        {
+            foreach (var own in c.OwnOppositePrices)
+                if (r.Side == OrderSide.Buy ? r.Price >= own : r.Price <= own)
+                    return No("self-cross", $"would cross our own {(r.Side == OrderSide.Buy ? "sell" : "buy")} order at {own}");
+        }
 
-        if (r.Cmd == "order")
+        if (r.Cmd is "order" or "cross")
         {
             if (c.ActiveOrders >= s.MaxActiveOrders) return No("limit-active", $"{c.ActiveOrders} active of max {s.MaxActiveOrders}");
             if (c.Entries >= s.MaxEntriesPerRun) return No("limit-entries", $"{c.Entries} entries of max {s.MaxEntriesPerRun}");

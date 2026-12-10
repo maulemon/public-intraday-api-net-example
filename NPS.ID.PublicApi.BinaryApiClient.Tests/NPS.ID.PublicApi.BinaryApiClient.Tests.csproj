@@ -31,6 +31,7 @@
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Cli\CommandLine.cs" Link="Linked\CommandLine.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Trading\OrderBuilder.cs" Link="Linked\OrderBuilder.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Trading\BatchBuilder.cs" Link="Linked\BatchBuilder.cs" />
+    <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Trading\CrossBuilder.cs" Link="Linked\CrossBuilder.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Trading\OrderCache.cs" Link="Linked\OrderCache.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Trading\ConfigurationCache.cs" Link="Linked\ConfigurationCache.cs" />
     <Compile Include="..\NPS.ID.PublicApi.BinaryApiClient\Pmd\ContractCache.cs" Link="Linked\ContractCache.cs" />

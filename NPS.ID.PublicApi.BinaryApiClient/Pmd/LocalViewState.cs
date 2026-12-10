@@ -392,6 +392,21 @@ public sealed class LocalViewState(ContractCache contracts, CheckReporter checks
         }
     }
 
+    /// <summary>
+    /// Finds a resting order by id in the books of every subscribed area (<c>cross</c>, R5). The order with the most recent
+    /// book update wins if an id sits in several books (cross-area copies); <c>IsBuy</c> tells the side.
+    /// </summary>
+    public (int Area, MarketType Market, long ContractId, bool IsBuy, long Price, int Quantity)? FindOrder(long orderId)
+    {
+        lock (_lock)
+            foreach (var b in _books.Values.OrderByDescending(x => x.LastUpdate))
+            {
+                if (b.Buy.TryGetValue(orderId, out var buy)) return (b.AreaId, b.Market, b.ContractId, true, buy.Price, buy.Quantity);
+                if (b.Sell.TryGetValue(orderId, out var sell)) return (b.AreaId, b.Market, b.ContractId, false, sell.Price, sell.Quantity);
+            }
+        return null;
+    }
+
     /// <summary>Current rebuilt books for an area and contract (one per market type), or empty.</summary>
     public IReadOnlyList<(MarketType Market, long Revision, IReadOnlyList<Order> Buy, IReadOnlyList<Order> Sell, DateTime LastUpdate)> Books(int area, long contractId)
     {

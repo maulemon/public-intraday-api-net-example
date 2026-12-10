@@ -116,6 +116,18 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
                 await GuardAndSendEntryAsync(entry, clientOrderIds[^1], force, ct, batch: true);
                 break;
             }
+            case "cross":
+            {
+                if (args.Length == 0) throw new CommandException("Usage: cross <orderId> [qty=..] [tif=..] [portfolio=..] [area=..] [force]");
+                var (force, rest) = TakeForce(args[1..]);
+                var target = CrossBuilder.Find(args[0], Trd.Orders, id => _pmd.LocalView.FindOrder(id) is { } b
+                    ? CrossBuilder.FromBook(id, b.Area, b.Market, b.ContractId, b.IsBuy, b.Price, b.Quantity) : null);
+                var overrides = CrossBuilder.Overrides(target, CommandLine.ParseOverrides(rest), Trd.Configuration, Guard?.Portfolios ?? []);
+                var entry = Orders.BuildOrderEntry(overrides, out var clientOrderId, force);
+                CommandCapture.Current?.AddLine($"[CROSS] order {target.OrderId} ({(target.FromCache ? "order cache" : $"local view area {target.Area}")}) {target.Side} {target.Quantity} @ {target.Price} -> {entry.Orders[0].Side} {entry.Orders[0].Quantity} {entry.Orders[0].TimeInForce}");
+                await GuardAndSendEntryAsync(entry, clientOrderId, force, ct, check: () => Guard?.CheckCross(entry, target, force), cross: true);
+                break;
+            }
             case "modify":
             {
                 if (args.Length == 0) throw new CommandException("Usage: modify <orderId|clientOrderId|last> [qty=..] [price=..] [tif=..] [expire=<min>] [text=..]");
@@ -359,16 +371,16 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
         }
     }
 
-    private async Task GuardAndSendEntryAsync(NPS.Intraday.Edge.Trading.V2.OrderEntry entry, string lastClientOrderId, bool force, CancellationToken ct, bool batch = false)
+    private async Task GuardAndSendEntryAsync(NPS.Intraday.Edge.Trading.V2.OrderEntry entry, string lastClientOrderId, bool force, CancellationToken ct, bool batch = false, Action? check = null, bool cross = false)
     {
-        Guard?.CheckEntry(entry, force); // R-42: throws when refused
+        if (check is not null) check(); else Guard?.CheckEntry(entry, force); // R-42: throws when refused
         string? requestId = null;
         // Registered before the frame goes out (the ack may follow at once). Undone only when the send returns
         // false (not connected, nothing written); an exception may come after the write, so the entry stays pending.
         var sent = await Trd.SendOrderEntryAsync(entry, lastClientOrderId, ct, id =>
         {
             requestId = id;
-            Guard?.EntrySending(entry, id);
+            Guard?.EntrySending(entry, id, cross);
         }, batch);
         if (!sent && requestId is not null) Guard?.EntryNotSent(requestId);
     }
