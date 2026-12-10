@@ -121,9 +121,10 @@ public sealed class OrderBuilder(ContractCache contracts, ConfigurationCache con
     /// Builds a <c>modify</c> for an order known from the OER cache. Unchanged fields are restated from
     /// the cached report. Supported keys: qty, price, tif, expire (minutes), text.
     /// </summary>
-    public OrderModification BuildModify(string idOrAlias, IReadOnlyDictionary<string, string> o, bool force = false)
+    public OrderModification BuildModify(string idOrAlias, IReadOnlyDictionary<string, string> o, bool force = false, bool foreign = false)
     {
-        var oer = ResolveOrder(idOrAlias);
+        var oer = foreign ? TryResolve(idOrAlias) : ResolveOrder(idOrAlias);
+        if (oer is null) return BuildUncachedModify(idOrAlias, o, force);
 
         var tif = o.TryGetValue("tif", out var t) ? ParseEnum<OrderTimeInForce>(t, "ORDER_TIME_IN_FORCE")
                 : HasExpiry(o) ? OrderTimeInForce.Gtd
@@ -170,9 +171,32 @@ public sealed class OrderBuilder(ContractCache contracts, ConfigurationCache con
     }
 
     /// <summary>Builds a <c>deactivate</c> for an order known from the OER cache (revision omitted → server uses latest).</summary>
-    public OrderModification BuildDeactivate(string idOrAlias)
+    public OrderModification BuildDeactivate(string? idOrAlias, IReadOnlyDictionary<string, string>? o = null, bool foreign = false)
     {
-        var oer = ResolveOrder(idOrAlias);
+        var clientId = o is not null && o.TryGetValue("clientOrderId", out var cid) ? cid : null;
+        if (idOrAlias is null && clientId is null) throw new CommandException("Usage: deac <orderId|clientOrderId|last> | deac clientOrderId=<id> portfolio=<id> market=<local|xbid> foreign=yes");
+        OrderExecutionReport? oer;
+        if (idOrAlias is not null) oer = foreign ? TryResolve(idOrAlias) : ResolveOrder(idOrAlias);
+        else
+        {
+            oer = string.IsNullOrEmpty(clientId) ? null : orders.All.FirstOrDefault(x => x.ClientOrderId == clientId); // "" never matches a cached order
+            if (oer is null && !foreign)
+                throw new CommandException($"No cached order with clientOrderId=[{clientId}]; for an order not in the cache add portfolio=, market= and foreign=yes.");
+        }
+        if (oer is null)
+        {
+            // foreign, not in the cache: the ref comes from the typed id, portfolio= and market= (revision unset).
+            OrderRef reference;
+            if (idOrAlias is null) reference = new OrderRef { ClientOrderId = clientId! };
+            else if (long.TryParse(idOrAlias, out var orderId)) reference = new OrderRef { OrderId = orderId };
+            else throw new CommandException($"Order '{idOrAlias}' is not in the cache: pass a numeric order id or clientOrderId=<id>, with portfolio= and market=.");
+            reference.PortfolioId = Require(o, "portfolio", "deac of an order not in the cache");
+            return new OrderModification
+            {
+                MarketType = ParseEnum<MarketType>(Require(o, "market", "deac of an order not in the cache"), "MARKET_TYPE"),
+                Deactivate = new Deactivate { Refs = { reference } },
+            };
+        }
 
         return new OrderModification
         {
@@ -216,6 +240,53 @@ public sealed class OrderBuilder(ContractCache contracts, ConfigurationCache con
     // -------------------------------------------------------------------------
     // Resolution helpers
     // -------------------------------------------------------------------------
+
+    /// <summary>The <c>foreign=yes</c> key: <c>yes</c> = true, <c>no</c> or absent = false, anything else is an error.</summary>
+    public static bool ParseForeign(IReadOnlyDictionary<string, string> o) =>
+        !o.TryGetValue("foreign", out var v) ? false
+        : v.Equals("yes", StringComparison.OrdinalIgnoreCase) ? true
+        : v.Equals("no", StringComparison.OrdinalIgnoreCase) ? false
+        : throw new CommandException($"Invalid foreign '{v}' (yes|no).");
+
+    /// <summary>Area and side typed for an uncached modify (the proto's ModifyOrder has no side; the guard needs it for <c>distance</c>).</summary>
+    public static (int? Area, OrderSide? Side) TypedTarget(IReadOnlyDictionary<string, string> o) =>
+        (o.TryGetValue("area", out var a) && int.TryParse(a, out var area) ? area : null,
+         o.TryGetValue("side", out var s) ? ParseEnum<OrderSide>(s, "ORDER_SIDE") : null);
+
+    private static string Require(IReadOnlyDictionary<string, string>? o, string key, string what) =>
+        o is not null && o.TryGetValue(key, out var v) ? v : throw new CommandException($"{what} needs {key}=.");
+
+    private OrderExecutionReport? TryResolve(string idOrAlias) => orders.Count == 0 ? null : orders.Resolve(idOrAlias);
+
+    /// <summary>A modify of an order that is not in the cache: nothing can be restated, so everything is typed (revision unset).</summary>
+    private static OrderModification BuildUncachedModify(string idOrAlias, IReadOnlyDictionary<string, string> o, bool force)
+    {
+        const string what = "modify of an order not in the cache";
+        if (!long.TryParse(idOrAlias, out var orderId))
+            throw new CommandException($"Order '{idOrAlias}' is not in the cache: pass a numeric order id; {what} needs contract= qty= price= tif= (and expire=/expireAt= for GTD), portfolio=, market=, area= and side=.");
+        foreach (var key in new[] { "contract", "qty", "price", "tif", "portfolio", "market", "area", "side" })
+            if (!o.ContainsKey(key))
+                throw new CommandException($"{what} needs contract= qty= price= tif= (and expire=/expireAt= for GTD), portfolio=, market=, area= and side=buy|sell (area and side are used by the guard only); missing {key}=.");
+        if (!int.TryParse(o["area"], out _)) throw new CommandException($"Invalid area id '{o["area"]}'.");
+        ParseEnum<OrderSide>(o["side"], "ORDER_SIDE");
+        var tif = ParseEnum<OrderTimeInForce>(o["tif"], "ORDER_TIME_IN_FORCE");
+        if (tif == OrderTimeInForce.Gtd && !HasExpiry(o)) throw new CommandException($"{what} with tif=gtd needs expire=<min> or expireAt=.");
+        var payload = new ModifyOrder
+        {
+            ContractId = ParseLong(o, "contract", 0),
+            Type = OrderType.Limit,
+            Quantity = ParseLong(o, "qty", 0),
+            UnitPrice = ParseLong(o, "price", 0),
+            TimeInForce = tif,
+        };
+        if (tif == OrderTimeInForce.Gtd) payload.ExpireTimeMs = ResolveExpiry(o, force);
+        if (o.TryGetValue("text", out var text)) payload.Text = text;
+        return new OrderModification
+        {
+            MarketType = ParseEnum<MarketType>(o["market"], "MARKET_TYPE"),
+            Modify = new Modify { Items = { new ModifyItem { Ref = new OrderRef { OrderId = orderId, PortfolioId = o["portfolio"] }, Payload = payload } } },
+        };
+    }
 
     private OrderExecutionReport ResolveOrder(string idOrAlias)
     {

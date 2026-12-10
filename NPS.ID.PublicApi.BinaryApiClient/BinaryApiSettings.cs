@@ -366,6 +366,9 @@ public class TradingGuardSettings
     /// <summary>Allow the per-command <c>force</c> flag, which bypasses every rule except <c>tripped</c> and <c>test-host</c> (the test-host check then runs even when <see cref="RequireTestHost"/> is false). Default false.</summary>
     public bool AllowForce { get; set; }
 
+    /// <summary>Allow <c>foreign=yes</c> on <c>deac</c> / <c>modify</c> of an order this process did not enter. The test host is then checked even when <see cref="RequireTestHost"/> is false, and the target's portfolio must be in <see cref="Portfolios"/>. Default false.</summary>
+    public bool AllowForeign { get; set; }
+
     /// <summary>Allowed (market, delivery area) pairs, e.g. <c>{"market":"LOCAL","area":33}</c>. Empty = refuse all.</summary>
     public List<GuardMarketArea> Allowed { get; set; } = [];
 

@@ -87,18 +87,71 @@ public sealed class OrderGuard
     }
 
     /// <summary>Checks a modify of a cached order (the new price/quantity); throws when refused. No-op when disabled.</summary>
-    public void CheckModify(OrderModification modification, bool force = false)
+    public void CheckModify(OrderModification modification, bool force = false, bool foreign = false, int? typedArea = null, OrderSide? typedSide = null)
     {
-        if (!Enabled) { RecordForceOff("modify", force); return; }
+        if (!Enabled) { RecordForceOff("modify", force); RecordForeignOff("modify", modification, foreign); return; }
         foreach (var item in modification.Modify.Items)
         {
-            var oer = _trading.Orders.All.FirstOrDefault(x => x.OrderId == item.Ref.OrderId && x.MarketType == modification.MarketType);
+            var oer = FindOer(item.Ref, modification.MarketType);
             var p = item.Payload;
-            var request = new GuardRequest("modify", modification.MarketType, oer?.DeliveryAreaId ?? 0, p.HasContractId ? p.ContractId : oer?.ContractId ?? 0,
-                oer?.Side ?? OrderSide.Unspecified, p.UnitPrice, p.Quantity, p.TimeInForce, p.HasExpireTimeMs ? p.ExpireTimeMs : null,
-                item.Ref.PortfolioId, item.Ref.OrderId);
-            Check(request, ours: oer is not null && IsOurs(oer), force);
+            var request = new GuardRequest("modify", modification.MarketType, oer?.DeliveryAreaId ?? typedArea ?? 0, p.HasContractId ? p.ContractId : oer?.ContractId ?? 0,
+                oer?.Side ?? typedSide ?? OrderSide.Unspecified, p.UnitPrice, p.Quantity, p.TimeInForce, p.HasExpireTimeMs ? p.ExpireTimeMs : null,
+                item.Ref.PortfolioId, item.Ref.IdCase == OrderRef.IdOneofCase.OrderId ? item.Ref.OrderId : null);
+            Check(request, ours: oer is not null && IsOurs(oer), force, foreign: foreign ? ForeignData("modify", modification.MarketType, item.Ref, oer) : null);
         }
+    }
+
+    /// <summary>
+    /// Checks a <c>deac</c> (R4). Our own orders are not checked (as before); another order is refused with <c>not-ours</c>
+    /// unless <paramref name="foreign"/> (then <c>foreign-not-allowed</c>, <c>test-host</c>, <c>portfolio</c>). No-op when disabled.
+    /// </summary>
+    public void CheckDeactivate(OrderModification modification, bool foreign = false)
+    {
+        if (!Enabled) { RecordForeignOff("deac", modification, foreign); return; }
+        foreach (var r in modification.Deactivate.Refs)
+        {
+            var oer = FindOer(r, modification.MarketType);
+            var ours = oer is not null ? IsOurs(oer)
+                : _owned.IsOurLeg(modification.MarketType, r.IdCase == OrderRef.IdOneofCase.OrderId ? r.OrderId : null,
+                    r.IdCase == OrderRef.IdOneofCase.ClientOrderId ? r.ClientOrderId : null);
+            if (ours && !foreign) continue;
+            var request = new GuardRequest("deac", modification.MarketType, oer?.DeliveryAreaId ?? 0, oer?.ContractId ?? 0,
+                oer?.Side ?? OrderSide.Unspecified, 0, 0, OrderTimeInForce.Unspecified, null, r.PortfolioId,
+                r.IdCase == OrderRef.IdOneofCase.OrderId ? r.OrderId : null);
+            Check(request, ours, force: false, foreign: foreign ? ForeignData("deac", modification.MarketType, r, oer) : null);
+        }
+    }
+
+    private OrderExecutionReport? FindOer(OrderRef r, MarketType market) => r.IdCase switch
+    {
+        OrderRef.IdOneofCase.OrderId => _trading.Orders.All.FirstOrDefault(x => x.OrderId == r.OrderId && x.MarketType == market),
+        OrderRef.IdOneofCase.ClientOrderId => _trading.Orders.All.FirstOrDefault(x => x.ClientOrderId == r.ClientOrderId && x.MarketType == market),
+        _ => null,
+    };
+
+    private static Dictionary<string, object?> ForeignData(string cmd, MarketType market, OrderRef r, OrderExecutionReport? oer, bool guardOff = false)
+    {
+        var data = new Dictionary<string, object?>
+        {
+            ["cmd"] = cmd,
+            ["orderId"] = r.IdCase == OrderRef.IdOneofCase.OrderId ? r.OrderId : null,
+            ["clientOrderId"] = r.IdCase == OrderRef.IdOneofCase.ClientOrderId ? r.ClientOrderId : null,
+            ["portfolio"] = r.PortfolioId,
+            ["market"] = GuardRules.MarketName(market),
+            ["cached"] = oer is not null,
+        };
+        if (guardOff) data["guard"] = "off";
+        return data;
+    }
+
+    /// <summary>Guard off: <c>foreign=yes</c> is recorded and changes nothing.</summary>
+    private void RecordForeignOff(string cmd, OrderModification m, bool foreign)
+    {
+        if (!foreign) return;
+        var refs = m.OpCase == OrderModification.OpOneofCase.Deactivate ? m.Deactivate.Refs.ToList() : m.Modify.Items.Select(i => i.Ref).ToList();
+        foreach (var r in refs)
+            _recorder.RecordControl(FrameRecorder.AllConnections, "guard.foreign-action", null,
+                ForeignData(cmd, m.MarketType, r, FindOer(r, m.MarketType), guardOff: true));
     }
 
     /// <summary><c>badorder</c> / <c>badmodify</c> are refused while the guard is on.</summary>
@@ -114,13 +167,16 @@ public sealed class OrderGuard
         if (force) _recorder.RecordControl(FrameRecorder.AllConnections, "guard.order-forced", null, new { cmd, guard = "off" });
     }
 
-    private void Check(GuardRequest r, bool ours, bool force, int extra = 0)
+    private void Check(GuardRequest r, bool ours, bool force, int extra = 0, Dictionary<string, object?>? foreign = null)
     {
         var (known, bid, ask) = _pmd.LocalView.Best(r.Area, ToPmd(r.Market), r.ContractId);
         var context = new GuardContext(_tradingHost, DateTimeOffset.UtcNow, _pmd.Contracts.Get(r.ContractId), known, bid, ask,
             OwnOppositePrices(r), ActiveCount() + extra, Entries + extra, Volatile.Read(ref _modifies), Tripped, ours);
-        var verdict = GuardRules.Evaluate(r, _settings, context, force);
+        var verdict = GuardRules.Evaluate(r, _settings, context, force, foreign is not null);
         var data = EventData(r, context, verdict);
+        if (verdict.Allowed && foreign is not null)
+            _recorder.RecordControl(FrameRecorder.AllConnections, "guard.foreign-action", null, foreign);
+        if (verdict.Allowed && r.Cmd == "deac") return; // a deac has no order values to record as allowed
         if (verdict.Allowed && force)
         {
             data["bypassed"] = verdict.Bypassed;

@@ -28,8 +28,20 @@ public static class GuardRules
     /// With <paramref name="force"/>: refuses only <c>tripped</c>, <c>force-not-allowed</c> (AllowForce off) and <c>test-host</c>
     /// (checked even when RequireTestHost is false); otherwise the rules still run and the first refusal is returned as <c>Bypassed</c>.
     /// </summary>
-    public static GuardVerdict Evaluate(GuardRequest r, TradingGuardSettings s, GuardContext c, bool force = false)
+    public static GuardVerdict Evaluate(GuardRequest r, TradingGuardSettings s, GuardContext c, bool force = false, bool foreign = false)
     {
+        if (foreign)
+        {
+            // foreign=yes (R4, P2-P4): not-ours is waived; AllowForeign, test host (even when RequireTestHost is off) and portfolio are required.
+            if (c.Tripped) return new("tripped", "the guard tripped; no orders until restart");
+            if (!s.AllowForeign) return new("foreign-not-allowed", "Trading:Guard:AllowForeign is false");
+            if (!c.TradingHost.Contains(".test.", StringComparison.OrdinalIgnoreCase))
+                return new("test-host", "the Trading host does not contain '.test.'");
+            if (!s.Portfolios.Contains(r.Portfolio, StringComparer.Ordinal))
+                return new("portfolio", "portfolio is not in Portfolios");
+            if (r.Cmd == "deac") return new("ok", null);
+            c = c with { Ours = true };
+        }
         if (!force) return EvaluateRules(r, s, c);
         if (c.Tripped) return new("tripped", "the guard tripped; no orders until restart");
         if (!s.AllowForce) return new("force-not-allowed", "Trading:Guard:AllowForce is false");

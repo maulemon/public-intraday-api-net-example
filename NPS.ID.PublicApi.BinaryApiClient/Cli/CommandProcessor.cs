@@ -120,15 +120,24 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
             {
                 if (args.Length == 0) throw new CommandException("Usage: modify <orderId|clientOrderId|last> [qty=..] [price=..] [tif=..] [expire=<min>] [text=..]");
                 var (force, rest) = TakeForce(args[1..]);
-                var modification = Orders.BuildModify(args[0], CommandLine.ParseOverrides(rest), force);
-                Guard?.CheckModify(modification, force);
+                var overrides = CommandLine.ParseOverrides(rest);
+                var foreign = OrderBuilder.ParseForeign(overrides);
+                var modification = Orders.BuildModify(args[0], overrides, force, foreign);
+                var (typedArea, typedSide) = OrderBuilder.TypedTarget(overrides);
+                Guard?.CheckModify(modification, force, foreign, typedArea, typedSide);
                 if (await Trd.SendModificationAsync(modification, ct)) Guard?.ModifySent();
                 break;
             }
             case "deac":
             {
-                if (args.Length == 0) throw new CommandException("Usage: deac <orderId|clientOrderId|last>");
-                await Trd.SendModificationAsync(Orders.BuildDeactivate(args[0]), ct);
+                if (args.Length == 0) throw new CommandException("Usage: deac <orderId|clientOrderId|last> | deac clientOrderId=<id> portfolio=<id> market=<local|xbid> foreign=yes");
+                // `deac clientOrderId=<id> …` has no positional id (so an empty id is expressible); otherwise args[0] is the id.
+                var keyed = DeacKeys.Any(k => args[0].StartsWith(k + "=", StringComparison.OrdinalIgnoreCase));
+                var overrides = CommandLine.ParseOverrides(keyed ? args : args[1..]);
+                var foreign = OrderBuilder.ParseForeign(overrides);
+                var modification = Orders.BuildDeactivate(keyed ? null : args[0], overrides, foreign);
+                Guard?.CheckDeactivate(modification, foreign);
+                await Trd.SendModificationAsync(modification, ct);
                 break;
             }
             case "badorder":
@@ -364,6 +373,8 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
         if (!sent && requestId is not null) Guard?.EntryNotSent(requestId);
     }
 
+    private static readonly string[] DeacKeys = ["clientOrderId", "portfolio", "market", "foreign"];
+
     private OrderGuard? Guard => connections.Guard;
 
     /// <summary>Takes the bare <c>force</c> flag (R3) out of the arguments.</summary>
@@ -516,8 +527,11 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
               order [k=v ...]        Enter an order. Defaults: random tradable contract & portfolio, SELL LIMIT GFS qty=3000 price=2500.
                                      Keys: side=buy|sell qty= price= contract= portfolio= area= market=local|xbid clientOrderId=<verbatim, "" ok>
                                            tif=ioc|fok|gtd|gfs expire=<minutes, GTD only> state=acti|hibe text=
-              modify <id> [k=v ...]  Modify a cached order (<id> = order_id, client_order_id or 'last'). Keys: qty price tif expire text
-              deac <id>              Deactivate a cached order
+              modify <id> [k=v ...]  Modify a cached order (<id> = order_id, client_order_id or 'last'). Keys: qty price tif expire expireAt text
+                                     foreign=yes: any company order (needs Trading:Guard:AllowForeign); not in the cache also needs
+                                     contract= qty= price= tif= (expire=/expireAt= for GTD) portfolio= market= area= side=
+              deac <id>              Deactivate a cached order. foreign=yes: any company order; not in the cache:
+                                     deac <orderId> | deac clientOrderId=<id>, with portfolio= market= foreign=yes
               badorder               Send an intentionally invalid order entry (demonstrates TradingAck errors)
               badmodify              Send a modify for a non-existent order (demonstrates ITEM_NOT_FOUND)
               trading cleanup        Order guard on: deactivate all orders this process entered, wait up to 10 s (guard.cleanup)
