@@ -65,7 +65,7 @@ The tokenizer and `bapi.sh` quoting are in [commands](commands.md) (Quoting). In
 | find the empty id | `$B events 'clientOrderId='` | `wait-for conn=TRD clientOrderId="" timeout=10` |
 | find `abc/1#x` | `$B events 'clientOrderId=abc/1#x'` | `assert events conn=TRD clientOrderId=abc/1#x >= 1` |
 
-Under the guard an empty id is refused as `client-order-id` unless `force`, because NP wants a unique, always populated id; the `force` order is then recognised by its label or fields ([commands](commands.md) Ownership on NP). `bapi.sh events` takes `key=value` arguments: `clientOrderId=` (empty) is the empty id. `text=` sends an empty text.
+Under the guard an empty id is refused as `client-order-id` unless `force`, because NP wants a unique, always populated id. With `force` NP TEST rejects it (`MISSING_REQUIRED_FIELD`, "Missing client order id"), so the forced empty id is only for testing that answer. `bapi.sh events` takes `key=value` arguments: `clientOrderId=` (empty) is the empty id. `text=` sends an empty text.
 
 Scenario example:
 
@@ -78,7 +78,7 @@ assert events conn=TRD clientOrderId=${prefix}-000 >= 1
 exec trading cleanup
 ```
 
-Our orders carry `[bapi <request id>.<index>]` in their label (`text`) unless `text=` is given. On NP (a PENDING ack without an order id) ownership comes from the execution report: by that label, a unique client order id, or the order fields ([commands](commands.md)). Orders with a non-empty client order id are recognised by it; a forced empty-id order only by label or fields, within 60 s ([commands](commands.md)).
+Our orders carry `[bapi <request id>.<index>]` in their label (`text`) unless `text=` is given. On NP (a PENDING ack without an order id) ownership comes from the execution report: by that label, a unique client order id, or the order fields ([commands](commands.md)). NP echoes the label in the report and enforces unique, non-empty client order ids (also against hibernated and deleted orders), so on NP an order of ours is recognised by its client order id. A reused id gets a PENDING ack and then a second ack REJECTED `ILLEGAL_FIELD`; use a new id every time.
 
 ### Reading the result
 
