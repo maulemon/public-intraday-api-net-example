@@ -597,7 +597,8 @@ public sealed class ControlServer(
                                      limit=<1..{{MaxLimit}}, default 100> wait=<seconds 0..{{MaxWait.TotalSeconds}}; waits for a match>
                                      Heartbeats excluded unless type=heartbeat. Response {cursor, oldestSeqInMemory, count, events}
                                      — pass cursor back as 'after'.
-        status                       Connection state, cache sizes, session + control directories.
+        status                       Connection state, cache sizes, session + control directories, warnings (login refused
+                                     elsewhere, trading guard off, not a test host).
                                      source=auto (default: read from the recording what memory no longer holds)
                                      | memory | disk. The response says which was used.
         localview [area=] [contract=] [conn=pmd2]  Rebuilt local view: summary with rates and cross-area
@@ -622,6 +623,7 @@ public sealed class ControlServer(
                               out: connect subscribe unsubscribe send
                       ctl:    scenario.mark control.request control.started guard.* checks.snapshot (conn ALL)
                               guard.order-allowed guard.order-refused guard.tripped guard.cleanup (order guard, conn ALL)
+                              guard.order-forced guard.foreign-action guard.cross-fill (force / foreign=yes / cross)
                               contract.added contract.state-change check.localview check.contract check.cross
                               client.action connection.held connection.resumed receive.paused receive.resumed session.reuse net.cut ws.drop
                               token.bad-refresh token.refresh-skipped token.expired ws.injected sockjs.open sockjs.close

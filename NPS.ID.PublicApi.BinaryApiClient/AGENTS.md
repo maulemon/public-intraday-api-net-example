@@ -52,7 +52,7 @@ Steps 2–6 can also be written once as a scenario script and run with `bapi.sh 
 - **Report facts with evidence:** the `seq` numbers, `wsSession` and timestamps behind each claim.
 
 **MUST NOT**
-- **No trading commands** (`order`, `modify`, `deac`, `badorder`, `badmodify`, `trading cleanup|trip`) unless the user explicitly asked. They place **real orders** on the configured environment.
+- **No trading commands** (`order`, `batch`, `cross`, `modify`, `deac`, `badorder`, `badmodify`, `trading cleanup|trip`) unless the user explicitly asked. They place **real orders** on the configured environment. The PowerDesk feature-testing rules are in [§16](#16-powerdesk-feature-testing).
 - **No disruptive commands** unless the scenario the user asked for needs them: `conn … slow`, `conn … pause`, `conn … abort`, `conn … refresh bad|skip`, `conn … cut`, `conn … drop`, `conn … session keep`, `conn … abortexisting on|once`, `net cut`, `net outage`, `send`, `conn pmd2 open`. They can make the server close the session, and a second session with the same user may affect the first.
 - **No `exec quit`** unless the user asked. It stops the client for everyone, and you cannot start it again.
 - **Never edit or delete** files in `sessions/`. They are the evidence.
@@ -76,8 +76,8 @@ bapi.sh <command> [key=value …]           everything else
 
 | Command | Parameters | Returns |
 |---|---|---|
-| `status` | none | connections (incl. `pmd2`, `stomp`), `wsSession`s, cache sizes, frames/s, test-hook state (`hooks`: back-off, silence, auto-resubscribe and the desired subscriptions), the login counter (`logins`), `lastSeq`, directories |
-| `exec` | the command line | `{ok, line, error, cursor, sent[], output[], quit}`; status 400 when `ok` is false |
+| `status` | none | connections (incl. `pmd2`, `stomp`), `wsSession`s, cache sizes, frames/s, test-hook state (`hooks`: back-off, silence, auto-resubscribe and the desired subscriptions), the login counter (`logins`), `warnings` (§6), `lastSeq`, directories |
+| `exec` | the command line | `{ok, line, error, cursor, sent[], output[], quit}`; status 400 when `ok` is false. Each `sent[]` entry is `{seq, conn, type, requestId}` plus `sentAt` (UTC ISO-8601, the recorded event's `ts`; absent only for `ws.injected`) and, for TRD requests that carry them, `clientOrderIds` (one per order, repeats and `""` kept) and `orderIds` (one per modify / deac ref; `cross` adds its target) |
 | `events` | `after` `conn` `type` `dir` `requestId` `limit` `wait` `source` | `{cursor, oldestSeqInMemory, source, count, events[]}` |
 | `localview` | `area` (filter), `conn=pmd2` | per-area frame counts, cross-area duplication (`sameAs`), rates, plus a per-book summary |
 | `localview` | `area` + `contract` | the full rebuilt book (bids high→low, asks low→high); 404 if unknown |
@@ -100,6 +100,8 @@ bapi.sh <command> [key=value …]           everything else
 | `type` | Comma list of event types (§7), e.g. `local_view,contract` | all **except heartbeat** |
 | `dir` | `in` (server→client), `out` (client→server), `ctl` (lifecycle and analysis) | all |
 | `requestId` | Only events carrying this request id (TRD only) | none |
+| `clientOrderId` | TRD frames that carry this client order id, exact string; an empty value matches only `""` (`bapi.sh events 'clientOrderId='`). Matches per frame: out entries, modify / deac refs, acks, reports, private-trade legs. Without `conn=` a disk read scans TRD only | none |
+| `orderId` | TRD frames that carry this numeric order id (also `previousOrderId`, `originalOrderId`, `refOrderId`). A `cross` request carries no id of its target: it is only in `sent[].orderIds` | none |
 | `limit` | 1–1000 | 100 |
 | `wait` | Seconds (≤60) to wait **until at least one match** arrives (memory only) | 0 |
 | `source` | `auto`: memory, and the recording for what memory no longer holds. `memory`. `disk`: the recording only | `auto` |
@@ -223,6 +225,8 @@ Injected frames that parse as a `ClientFrame` are recorded as normal `out` frame
 
 Out frames are recorded **after** the send completes. For a frame of 64 KiB or more a `send.start` ctl event is recorded first, because the server can react (e.g. close) before the send finishes, giving its reaction a lower `seq` than the out frame. Order by `send.start` in that case.
 
+**Quoting.** The console, `exec` and `.scn` `exec` lines split on whitespace (spaces and tabs). A `"` starts a quoted part that ends at the next unescaped `"`; inside quotes `\"` is a quote and `\\` a backslash, any other `\` is literal (`abc\1` stays `abc\1`). Quotes may sit inside a token: `clientOrderId="  "` gives `clientOrderId=` plus two spaces. An unterminated quote fails the command. `send` and `mark` keep the plain split: their text is raw (JSON quotes are kept, a `mark` text is not unquoted). An empty value (`key=`) is allowed only for `clientOrderId` and `text`. **`bapi.sh` joins its arguments with spaces and the shell removes double quotes first**, so from Git Bash put single quotes around a token that holds them: `bapi.sh exec order 'clientOrderId=""'`. In a `.scn` file write the quotes as they are (§16). `clientOrderId` and `text` are sent verbatim (never trimmed or padded).
+
 **Trading. Only when the user asks.** With `Trading:Enabled=false` (§12) there is no TRD connection: every command below, `trading …`, `hb trd`, `conn trd …`, `send trd …`, `net cut …trd…` and the `.scn` step `assert connected trd` fail with `ok:false`, "Trading is disabled", and `orders` / `configuration` answer 404 with the same text. `status.trading` is `{"enabled":false}`.
 
 | Command | Effect |
@@ -231,13 +235,28 @@ Out frames are recorded **after** the send completes. For a frame of 64 KiB or m
 | `ptsub [n]` / `ptunsub` | Private trades |
 | `cfgsub` / `cfgunsub` | Configuration and portfolios |
 | `tlsub` / `tlunsub` | Throttling limits |
-| `order [k=v …]` | Enters an order. Keys: `side qty price contract portfolio area market tif expire state text`. Defaults: SELL LIMIT GFS qty=3000 price=2500 on a random tradable contract. Needs `csub`, `cfgsub` and `oersub` first |
-| `modify <id\|last> [k=v …]` / `deac <id\|last>` | Modifies or deactivates a cached order |
+| `order [k=v …] [force]` | Enters an order. Keys: `side qty price contract portfolio area market tif expire expireAt state text clientOrderId`. Defaults: SELL LIMIT GFS qty=3000 price=2500 on a random tradable contract. Needs `csub`, `cfgsub` and `oersub` first. `clientOrderId` is sent verbatim (`""`, spaces, `abc/1#x`). `expireAt=<ISO-8601 UTC \| unix ms>` is sent unrounded (past values allowed), implies GTD unless `tif=` is given, and wins over `expire=`. `expire=<min>` is rounded down to 5 minutes; `expire<=0` needs `force` (and is still rounded). `force`: see the guard paragraph |
+| `batch …` | One order entry with several orders. **Explicit:** `batch [rejectPartially=true\|false] [force] [common k=v …] ; <k=v …> ; <k=v …>` (tokens before the first `;` are common; `;` alone or as the suffix of a token; a value cannot end in `;`, there is no escape). **Generator:** `batch n=<1..500> [invalid=<pct>%\|<count>] [invalid.<key>=<value> …] [clientOrderId=<prefix>] [rejectPartially=…] [force] [k=v …]`: the invalid orders are spread evenly, they get the `invalid.` overrides (default `qty=0`); ids are `<prefix>-000`, `-001`, … (0-based), GUIDs without a prefix. `rejectPartially` is sent only when typed. A common `clientOrderId=` in the explicit form gives every order the same id. The reply lists every order once (`[BATCH] #i …`); the console and `console.log` show at most 20 and then `... N more`. The contract is resolved per distinct (portfolio, area, market) when `contract=` is not given |
+| `cross <orderId> [qty=] [tif=] [portfolio=] [area=] [force]` | Enters the opposite order at the target's price (default `tif` IOC, default `qty` = the target's remaining quantity). The target comes from the order cache, else from the local view of any subscribed area; `[CROSS]` in `output` names the source (`order cache` / `local view area N`). Portfolio: `portfolio=` or the first of `Guard:Portfolios` with WRITE on the area. Other keys are refused. A remaining quantity above `MaxQuantity` is refused as `quantity`: give `qty=` or `force`. With the guard on, a target that is not ours and whose portfolio is unknown (found only in the local view, which carries no portfolio) is refused as `portfolio`; `force` does not bypass that, as it does not bypass `tripped` or `test-host`. A foreign `cross` therefore needs `oersub` (the target must appear in `orders`) and its portfolio in `Guard:Portfolios`; our own orders as targets are unaffected. With the guard off there is no portfolio check (the test host still applies). `cross` is an ordinary IOC order at the target's price: the exchange matches it by price-time priority against **any** resting order at that price or better, not necessarily the named target, so it can trade with another company. Check the `[CROSS]` output (contract, side, price) against the book (`localview area=<a> contract=<c>`) first. A cached target must be active: a cached target whose last report state is not ACTI fails the command (`cross target <id> is not active (state IACT)`, before the guard, so also with the guard off, and `force` does not bypass it); local-view targets are resting by definition. With the guard off `cross` needs no `AllowForeign`. Use `cross` only on Brady TEST orders |
+| `modify <id\|last> [k=v …] [force]` | Modifies a cached order. Keys: `qty price tif expire expireAt text`. `force` must come **after** the id (`modify <id> force`; `modify force <id>` fails the lookup). `foreign=yes`: any company order (§16). An order that is not cached needs `foreign=yes` and `contract= qty= price= tif= portfolio= market= area= side=` (plus `expire=` / `expireAt=` for GTD); `area` and `side` are for the guard only and are not sent |
+| `deac <id\|last> [foreign=yes]` | Deactivates a cached order. Further tokens must be `key=value`. Uncached (`foreign=yes`): `deac <orderId> portfolio=<id> market=<local\|xbid> foreign=yes`, or `deac clientOrderId=<id> portfolio=<id> market=<local\|xbid> foreign=yes` (revision unset). The first token counts as keyed only when it starts with `clientOrderId=`, `portfolio=`, `market=` or `foreign=`, so a cached client order id that starts with one of those cannot be addressed positionally |
 | `badorder` / `badmodify` | Deliberately invalid requests (error-path demos). Refused while the order guard is on |
 | `trading cleanup` | Order guard on: deactivates every active order **this process** entered, waits up to 10 s for the reports, records `guard.cleanup` (R-42) |
 | `trading trip` | Order guard on: trips the guard (`guard.tripped`), runs the cleanup, then refuses every order until restart (R-42) |
 
-**Order guard (R-42, `Trading:Guard:Enabled`, off by default).** Every `order` and `modify` is checked **before** it is sent: test host, allowed (market, area) pairs, portfolio list, contract ACTI and far enough ahead, quantity, TIF and `expire`, the live local view of the area (subscribed, book known), the distance from the best opposite price (or the empty-book bounds), not crossing our own opposite order, and the per-process limits. A refusal fails the command like any failed `exec` (a `.scn` step fails) and records `guard.order-refused` with the `rule`; an accepted check records `guard.order-allowed`. `deac` is always allowed. "Ours" = orders whose `clientOrderId` this process generated (and their successors); other company users' orders are never counted or touched. Cleanup runs at the end of every `run` scenario that entered an order, on `quit`, Ctrl+C / SIGTERM and on a trip. The guard trips on a fill or private trade of one of our orders, on `trading trip`, and when the file `control/STOP` exists (checked every 5 s). `status` shows a `guard` block.
+**Order guard (R-42, `Trading:Guard:Enabled`, off by default).** Every `order` and `modify` is checked **before** it is sent: test host, allowed (market, area) pairs, portfolio list, contract ACTI and far enough ahead, quantity, TIF and `expire`, the live local view of the area (subscribed, book known), the distance from the best opposite price (or the empty-book bounds), not crossing our own opposite order, and the per-process limits. A refusal fails the command like any failed `exec` (a `.scn` step fails) and records `guard.order-refused` with the `rule`; an accepted check records `guard.order-allowed`. `deac` of our own orders is not checked. "Ours" = orders whose request id this process sent (registered **before** the send, per order of a batch; matched to order ids by the acks) and their successors; other company users' orders are never counted or touched, and `deac` / `modify` of one is refused `not-ours` unless `foreign=yes` is allowed (below). Every order of a `batch` is checked as an `order`; one refusal refuses the whole batch (unless `force`), the limits count every order, and `self-cross` does not see other orders of the same batch.
+
+**Guard flags (PDDEV-11355, all off unless set).**
+
+| Flag | Needs | Effect |
+|---|---|---|
+| `force` (bare token on `order`, `batch`, `cross`, `modify`) | `Guard:AllowForce` | Bypasses every rule except `tripped` and `test-host` (the test host is checked even when `RequireTestHost` is false). Records `guard.order-forced` with `bypassed`. Without `AllowForce`: refused `force-not-allowed`. Guard off: recorded with `guard:"off"`, nothing else changes |
+| `foreign=yes` (`deac`, `modify`) | `Guard:AllowForeign` | Waives `not-ours`. The test host is always checked, and the order's portfolio must be in `Guard:Portfolios` (`portfolio`). Records `guard.foreign-action`. Without `AllowForeign`: `foreign-not-allowed`. Guard off: recorded only |
+| `cross` | | `tripped` and the test host always, **also with the guard off**. A target that is not ours needs `AllowForeign` and its portfolio in `Guard:Portfolios`; an unknown portfolio (local view only) is refused as `portfolio`, and `force` does not bypass that. `tif`, `expire`, `distance` and `self-cross` are not applied; the other rules are. Records `guard.foreign-action` (`cmd: "cross"`) |
+
+**Fills.** A fill or private trade of an order entered by `cross` records `guard.cross-fill` and does **not** trip the guard (a modified resting cross order keeps this); a fill of any other order of ours trips it. A cross fill reported only by client order id after the ack trips (fails safe).
+
+**Cleanup of unacked entries.** Acked orders are deactivated by order id. An entry with no ack yet is deactivated by client order id only when that id is non-empty and unique among our orders; otherwise it is listed in `stillActive` as `no-ack:<requestId>` (`<requestId>#<i>` for the orders after the first of a batch) and never guessed. Cleanup runs at the end of every `run` scenario that entered an order, on `quit`, Ctrl+C / SIGTERM and on a trip. The guard trips on a fill or private trade of one of our orders, on `trading trip`, and when the file `control/STOP` exists (checked every 5 s). `status` shows a `guard` block.
 
 ---
 
@@ -260,7 +279,8 @@ Out frames are recorded **after** the send completes. For a frame of 64 KiB or m
 | `localview area=X contract=Y` gives 404 | Not subscribed to that area, no snapshot yet, or the wrong contract id. Use `localview area=X` to list books |
 | Numbers in frames are strings, e.g. `"contractId":"5"` | Protobuf JSON writes int64 values as strings. Convert before comparing |
 | `type` filter returns nothing | Types use snake_case (`local_view`, not `localView`); the frame's own fields use camelCase. STOMP message types are the topic names (`localview`, `contracts`) |
-| A frame has `"compact": true` and no `frame` | `Recording:CompactDeltas` is on: decode `raw` with `schema/schema.pb` (§10). Memory and `events` from memory still have the full frame |
+| A frame has `"compact": true` and no `frame` | `Recording:CompactDeltas` is on: decode `raw` with `schema/schema.pb` (§10). Memory and `events` from memory still have the full frame. Only incoming PMD / PMD2 deltas are compacted; TRD frames never are. Older recordings may hold compact TRD lines that `clientOrderId=` / `orderId=` cannot match |
+| `status.warnings` is not empty | Strings: `"<CONN> refused: can login only once at <ts> (same user active elsewhere?)"` (cleared by the next accepted `connected`; stays through `conn <c> stop` / `hold`), `"trading guard off"`, `"not a test host"` (the last two only with trading on). With the shipped settings: `["trading guard off"]` |
 | A frame has `"rawRemoved": true` | Redacted (username or company users); the wire bytes were dropped on purpose |
 | Files are `pmd-0001.ndjson`, `pmd-0002.ndjson.gz`, … | Hourly rotation (and optional gzip). The bundled tools read all segments |
 | `localview.unknown-contract` appears 10 s late | A book for an unknown contract waits 10 s for its contract. If the contract arrives, `check.cross` `book-before-contract` is recorded instead |
@@ -314,8 +334,11 @@ Every event (in `events` replies and in the `.ndjson` files) has these fields:
 | `net.outage` | conn `ALL`: `state` (`on`), `seconds`, `until`, `exit`, `output` (`net outage`, R-53). The session 6 runner writes the end as a scenario mark `net.outage {"state":"off",…}` |
 | `session.abort-existing` | `conn`, `wsSession`, `mode` (`once` \| `on` \| `setting`): this connect's URL carries `abortExisting=true` (R-54). TRD's answer is in the `connected` frame: `frame.connected.abortExisting` |
 | `ws.drop` | `conn`, `wsSession`, `local`, `remote`, `cut` (whether a cut was on): `conn <c> drop`. The back-off then shows `reason` `drop` (R-44) |
-| `guard.order-allowed` / `guard.order-refused` | conn `ALL`. `cmd` (`order` \| `modify` \| `badorder` …), `market`, `area`, `contract`, `side`, `price`, `qty`, `expireMin`, `bestBid`, `bestAsk`, `rule` (`ok`, or the refusing rule: `tripped` `test-host` `not-ours` `market-area` `portfolio` `contract-state` `lead-time` `quantity` `tif` `expire` `book-unknown` `distance` `self-cross` `limit-active` `limit-entries` `limit-modifies` `bad-request`), `detail`, `orderId` (modify) (R-42) |
-| `guard.cleanup` / `guard.tripped` | cleanup: `trigger` (`command`, `scenario <ID>`, `quit`, `ctrl-c`, `sigterm`, `trip`), `deactivated`, `stillActive` (order ids); trip: `reason` (R-42) |
+| `guard.order-allowed` / `guard.order-refused` | conn `ALL`. `cmd` (`order` \| `modify` \| `deac` \| `cross` \| `badorder` …), `market`, `area`, `contract`, `side`, `price`, `qty`, `expireMin`, `bestBid`, `bestAsk`, `rule` (`ok`, or the refusing rule: `tripped` `test-host` `not-ours` `market-area` `portfolio` `contract-state` `lead-time` `quantity` `tif` `expire` `book-unknown` `distance` `self-cross` `limit-active` `limit-entries` `limit-modifies` `bad-request` `force-not-allowed` `foreign-not-allowed`), `detail`, `orderId` (modify) (R-42) |
+| `guard.order-forced` | conn `ALL`. Recorded instead of `guard.order-allowed` for a command with `force`: the same fields plus `bypassed` (the rule that would have refused, or `none`). With the guard off: `{cmd, guard:"off"}` and nothing else changes (§16) |
+| `guard.foreign-action` | conn `ALL`. `deac` / `modify` with `foreign=yes`, or `cross`: `cmd`, `orderId` / `clientOrderId`, `portfolio`, `market`, `cached`; `cross` adds `ours`. Guard off: the same with `guard:"off"`, recorded only (§16) |
+| `guard.cross-fill` | conn `ALL`. A fill (`orderId`, `action`) or private trade (`tradeId`, `orderId`) of an order entered by `cross`. Does **not** trip the guard (§16) |
+| `guard.cleanup` / `guard.tripped` | cleanup: `trigger` (`command`, `scenario <ID>`, `quit`, `ctrl-c`, `sigterm`, `trip`), `deactivated`, `stillActive` (order ids, or `no-ack:<requestId>` / `no-ack:<requestId>#<i>` for an entry never acked and not addressable by a unique client order id), `noAck`; trip: `reason` (R-42) |
 | `send.start` | `bytes`, `messageType`. Recorded before sending a frame of 64 KiB or more; the `out` frame follows when the send completes |
 | `ws.close-sent` / `ws.close` | `initiator` (client or server), `status`, `statusName`, `description` |
 | `ws.ended` | `endedBy`, `state`, `closeStatus`, `connectedForMs` |
@@ -406,7 +429,7 @@ assert connected pmd
 | Step | Meaning |
 |---|---|
 | `exec <line>` | Runs a console command. Fails when it fails or a frame was dropped |
-| `wait-for <filter> [count=N] timeout=S [optional=true]` | Waits for N events after the last `exec`. Filter keys as for `events`: `type`, `conn`, `dir`, `requestId` |
+| `wait-for <filter> [count=N] timeout=S [optional=true]` | Waits for N events after the last `exec`. Filter keys as for `events`: `type`, `conn`, `dir`, `requestId`, `clientOrderId`, `orderId`. Values may be quoted (`clientOrderId=""` is the empty id) |
 | `sleep S` / `mark <text>` | Wait / extra marker |
 | `assert check <area.kind> <op> N` | Count in the current wsSession (PMD + PMD2) |
 | `assert events <filter> <op> N` | Events since the scenario start (in memory) |
@@ -461,7 +484,7 @@ Find area ids with `exec dasub`, then `events type=delivery_area limit=1 wait=10
 | `schema/` | The exact `.proto` files plus `schema.pb` (FileDescriptorSet) |
 | `exports/` | `export-replay` files |
 
-**Evidence per scenario.** `bapi.sh evidence <ID>` finds the last `<ID> start` mark and the next `<ID> end` mark and writes `evidence/<ID>/` in the control folder (`out=` to change): `requests.ndjson`, `responses.ndjson` (snapshots and errors complete, deltas capped at 30 per connection/type/area), `lifecycle.ndjson`, `heartbeats.json`, `manifest.json`. Same as `python3 extract_evidence.py <sessionDirectory> <outDir> <ID> --mark`, which also takes explicit seq ranges.
+**Evidence per scenario.** `bapi.sh evidence <ID>` finds the last `<ID> start` mark and the next `<ID> end` mark and writes `evidence/<ID>/` in the control folder (`out=` to change): `requests.ndjson`, `responses.ndjson` (snapshots and errors complete, deltas capped at 30 per connection/type/area), `lifecycle.ndjson`, `heartbeats.json`, `trading.json`, `manifest.json`. `trading.json` has one item per TRD request (`requestId`, `sentAt`, `request`, `ack`, `error`, `reports`) and `unmatched`; a report that names ids of several requests appears under each; it is never capped. Same as `python3 extract_evidence.py <sessionDirectory> <outDir> <ID> --mark`, which also takes explicit seq ranges.
 
 **Summary report.** Standard-library Python, safe to run at any time, including while the client is running:
 
@@ -541,7 +564,7 @@ Keep observations (what the data shows) separate from interpretation (what it pr
   - `Pmd:StartupCommands`, `Stomp:StartupCommands` (string arrays, default empty): subscribe lines run on the first `connected` of that connection, §5.
   - `Trading:Enabled` (default true). `false`: no TRD socket, no order guard, `Trading:Host` not required, trading commands refused with "Trading is disabled" (§5), `status.trading` = `{"enabled":false}`.
   - `Trading:AutoHibe` and `Trading:AbortExisting` (on reconnects; runtime `conn trd abortexisting on|off|once`, R-54).
-  - `Trading:Guard` (R-42, `Enabled` false = no checks, behaviour unchanged): `RequireTestHost` (true: refuse unless the Trading host contains `.test.`), `Allowed` (`[{"Market":"LOCAL","Area":33}, …]`), `Portfolios` (empty = refuse all), `MinLeadHours` (per market, e.g. `{"LOCAL":12,"XBID":3}`), `MaxQuantity`, `MinDistancePercent` (20) / `MinDistanceAbs` (50) (buy ≤ best ask − max(%, abs), sell ≥ best bid + max(%, abs)), `EmptyBookMaxBuy` / `EmptyBookMinSell` (bounds when the opposite side is empty), `AllowedTif` (e.g. `["GTD"]`), `MaxExpireMinutes` (60), `MaxActiveOrders`, `MaxEntriesPerRun`, `MaxModifiesPerRun`. Prices and quantities are in the API's units (prices in cents). Session 5 values: `appsettings.session5.example.json`.
+  - `Trading:Guard` (R-42, `Enabled` false = no checks, behaviour unchanged): `RequireTestHost` (true: refuse unless the Trading host contains `.test.`), `AllowForce` (default false: allows the `force` flag, §5), `AllowForeign` (default false: allows `foreign=yes` and `cross` of other users' orders, §5), `Allowed` (`[{"Market":"LOCAL","Area":33}, …]`), `Portfolios` (empty = refuse all), `MinLeadHours` (per market, e.g. `{"LOCAL":12,"XBID":3}`), `MaxQuantity`, `MinDistancePercent` (20) / `MinDistanceAbs` (50) (buy ≤ best ask − max(%, abs), sell ≥ best bid + max(%, abs)), `EmptyBookMaxBuy` / `EmptyBookMinSell` (bounds when the opposite side is empty), `AllowedTif` (e.g. `["GTD"]`), `MaxExpireMinutes` (60), `MaxActiveOrders`, `MaxEntriesPerRun`, `MaxModifiesPerRun`. Prices and quantities are in the API's units (prices in cents). Session 5 values: `appsettings.session5.example.json`. PowerDesk feature testing (§16): `appsettings.pdtest.example.json`, read through `BINARY_API_SETTINGS`: guard on, `RequireTestHost`, `AllowForce`, `AllowForeign`, `Allowed` XBID areas 8 and 9, `Portfolios` N03263-16 / -24 / -25, `MinLeadHours` XBID 1, `AllowedTif` GTD / IOC, `MaxExpireMinutes` 60, `MaxQuantity` 1000, `MaxActiveOrders` 100, `MaxEntriesPerRun` 300, `MaxModifiesPerRun` 100, PMD `AutoResubscribe` on, no STOMP, no PMD2. No credentials or hosts in it: they come from `appsettings.json` / `appsettings.local.json`.
   - `Blackhole` (R-44): `Script` (path of `blackhole.sh`, or the root-owned copy; empty = `conn <c> cut` disabled), `Sudo` (true: run it as `sudo -n <script>`), `DryRun` (false; true passes `--dry-run`, nothing changes).
   - `Reconnect` (R-32): reconnect back-off. Keys, all optional, defaults = the old behaviour: `InitialDelayMs` (1000), `MaxDelayMs` (30000), `ResetAfterMs` (60000: a connection open this long resets the delay and the attempt counter), `MaxAttempts` (0 = never give up; otherwise `connection.given-up` and the connection is held until `conn <c> resume`), `JitterPercent` (0; ± random share of each delay, 0–50), `ThrottledDelayMs` (0 = off; minimum next delay after a "Login Throttling limit reached" text), `LoginOnceDelayMs` (0 = off; same for "can login only once"), `LoginWarn20s` (8) and `LoginWarn20m` (18) (login counter warnings, global only, record-only). `Pmd:Reconnect` (PMD and PMD2), `Trading:Reconnect` and `Stomp:Reconnect` override the global values key by key. Runtime: `conn <c> backoff`.
   - `Pmd:AutoResubscribe`, `Stomp:AutoResubscribe` (R-31, default false): after a reconnect (not the first connect of the process), re-send the subscriptions the operator had made with the subscribe commands (`csub`, `dasub`, `lvsub`, `tsub`, `pssub`, `h2hsub`, `atcsub`; STOMP `stomp sub`), in the order contracts, delivery areas, local view (one frame with all areas), the rest in the order made. `send …` injections and server errors never change the set; `lvunsub` / `cunsub` / … remove from it. PMD and PMD2 each keep their own set; TRD has none. Runtime: `conn <c> resub on|off|now|show`.
@@ -682,3 +705,87 @@ query `deploy/azure/queries/npq8_revision_gaps.sql` (revision gaps per area).
 **Laptop opt-in upload (A21):** the local client can upload to the same storage with `Recording:Upload` (`Enabled`,
 `AccountUrl`, `Prefix` = `env=test/host=maulaptop`; `CompressClosedSegments` must be off; `az login` supplies the
 credential). Off unless configured.
+
+
+---
+
+## 16. PowerDesk feature testing
+
+A local client on member test drives the **Brady TEST company** like PowerDesk does, to test PowerDesk's reaction to order flows (batches, rejections, foreign actions, crosses). Everything here is trading: only when the user asked, and only after the user's "safe to run".
+
+### Safety rules
+
+1. **Test host only.** `force`, `foreign=yes` and `cross` check the test host themselves, also with `RequireTestHost` false and `cross` also with the guard off. `status.warnings` shows `"not a test host"` otherwise.
+2. **Only the Brady TEST company and its `Guard:Portfolios`** (N03263-16, -24, -25 in the profile). Never another company's orders or portfolios.
+3. **`trading cleanup` at the end of every run**, then check `stillActive` in `guard.cleanup`. A `no-ack:` entry is not deactivated: look it up by hand.
+4. **Never act on other companies' orders.** `foreign=yes` and `cross` are for orders of the Brady TEST company. `cross` is an ordinary IOC order at the target's price, matched by price-time priority against **any** resting order at that price or better, not necessarily the named target, so it can trade with another company: check the `[CROSS]` output (contract, side, price) against the book (`localview area=<a> contract=<c>`) before you rely on it.
+5. **A fill of a `cross` order does not trip the guard; any other fill of ours does** (`guard.tripped`, then every order is refused until restart). Do not restart to get round a trip: report it.
+6. **`ca-binapi-mt` must be Stopped before a local pdtest run** (`binapi-az.sh status mt`: `runningStatus` Stopped, empty replica list). It uses the same users; one session per user, never both at once. `status.warnings` shows `"<CONN> refused: can login only once …"` when the user is active elsewhere: stop and report.
+7. **`cross` only on Brady TEST orders.** With the guard on, a foreign target whose portfolio is unknown (found only in the local view) is refused as `portfolio`, and `force` does not bypass it: subscribe `oersub`, so the target shows in `orders`, and its portfolio must be in `Guard:Portfolios`. Our own orders as targets are unaffected. With the guard off there is no portfolio check and no `AllowForeign` is needed (the test host still applies). A cached target must be active: an inactive one (state not ACTI) fails the command, guard on or off, and `force` does not bypass it.
+8. **Invalid orders need `force`.** A `batch` with `invalid=…` (default override `qty=0`) is refused by the guard as `quantity` (other invalid values may pass it), and one refusal refuses the whole batch. With `force` the batch goes out, and `force` then bypasses every rule except `tripped` and the test host **for every order of that batch**. Keep such batches small, on a Brady TEST portfolio and area from the profile.
+9. `force` and `foreign=yes` are for the cases the user names. Do not add them to get a refused command through.
+
+### Start (human)
+
+```bash
+export BINARY_API_SETTINGS=<path>/NPS.ID.PublicApi.BinaryApiClient/appsettings.pdtest.example.json
+export BINARY_API_CONTROL_DIR=D:/TestFolder/binary-api-pdtest
+dotnet run --project NPS.ID.PublicApi.BinaryApiClient
+```
+
+Credentials stay in `appsettings.local.json`. The control folder `D:\TestFolder\binary-api-pdtest` keeps these runs apart from the others.
+
+### Recipe
+
+```bash
+B=D:/TestFolder/binary-api-pdtest/bapi.sh
+$B status                                  # connected? warnings empty? lastSeq, wsSessions
+$B exec cfgsub ; $B exec oersub ; $B exec ptsub ; $B exec csub ; $B exec lvsub 8 9
+$B exec mark PDT1 start: <goal>
+$B localview area=8 contract=<id>         # the book of the contract: <p> comes from here, at a distance that meets the guard
+$B exec order side=buy qty=100 price=<p> contract=<id> tif=GTD expire=30 portfolio=N03263-16 area=8 market=xbid 'clientOrderId="  "'
+$B exec batch n=20 invalid=10% force clientOrderId=T1 qty=10 price=<p> contract=<id> tif=GTD expire=30 portfolio=N03263-16 area=8 market=xbid
+$B exec deac <foreignOrderId> portfolio=N03263-24 market=xbid foreign=yes
+$B exec cross <targetOrderId>               # check the [CROSS] line against the book first
+$B events after=<cursor> clientOrderId=T1-003 wait=10     # the frames of one order
+$B exec trading cleanup
+$B exec mark PDT1 end
+$B evidence PDT1                          # evidence/PDT1/trading.json: request, ack, reports per requestId
+```
+
+- Subscribe `cfgsub`, `oersub`, `ptsub`, `csub` and `lvsub <areas>` first: the guard needs the contract and the local view (`book-unknown` otherwise), and `cross` needs the order cache or the book of the target.
+- `<foreignOrderId>` and `<targetOrderId>` are different orders: the first is deactivated, the second must still be active (an inactive cached target is refused).
+- The examples pass the pdtest guard as written (qty <= 1000, GTD with `expire` <= 60 or IOC, areas 8 / 9, listed portfolios, a `price` that satisfies the distance rule); the invalid-order batches carry `force`.
+- Under the pdtest profile a plain `order` (qty 3000, GFS) is refused. Give `qty<=1000 tif=GTD expire=<min>` (`expire` <= 60) or `force`.
+- Correlate with `sent[].requestId`, `sent[].clientOrderIds` / `orderIds` and `events clientOrderId=` / `orderId=` / `requestId=`. `sent[].sentAt` is the send time.
+- `events clientOrderId=` is an exact string match. `orderId=` of a `cross` target finds the target's reports, not the cross request.
+
+### Empty and odd client order ids
+
+The tokenizer and `bapi.sh` quoting are in §5 (Quoting). In Git Bash the shell removes double quotes, so quote the whole token with single quotes:
+
+| Client order id | `bapi.sh` | `.scn` |
+|---|---|---|
+| empty `""` | `$B exec order 'clientOrderId=""' …` | `exec order clientOrderId="" …` |
+| two spaces | `$B exec order 'clientOrderId="  "' …` | `exec order clientOrderId="  " …` |
+| `abc/1#x` | `$B exec order 'clientOrderId=abc/1#x' …` | `exec order clientOrderId=abc/1#x …` |
+| find the empty id | `$B events 'clientOrderId='` | `wait-for conn=TRD clientOrderId="" timeout=10` |
+| find `abc/1#x` | `$B events 'clientOrderId=abc/1#x'` | `assert events conn=TRD clientOrderId=abc/1#x >= 1` |
+
+`bapi.sh events` takes `key=value` arguments: `clientOrderId=` (empty) is the empty id. `text=` sends an empty text.
+
+Scenario example:
+
+```text
+id: PDT2
+title: batch with 10 percent invalid orders, then cleanup
+exec batch n=10 invalid=10% force clientOrderId=${prefix} qty=10 price=${price} contract=${contract} tif=GTD expire=30 portfolio=N03263-16 area=8 market=xbid
+wait-for conn=TRD type=trading_ack count=1 timeout=15
+assert events conn=TRD clientOrderId=${prefix}-000 >= 1
+exec trading cleanup
+```
+
+### Reading the result
+
+- `guard.order-refused` `rule`, `guard.order-forced` `bypassed`, `guard.foreign-action`, `guard.cross-fill`, `guard.tripped`, `guard.cleanup` (§7).
+- `trading.json` in the evidence folder: one item per request, with its ack, errors and the reports that name its order ids. The fake server's rejections (`tools/FakePmdServer/README.md`) give `ILLEGAL_FIELD` to the good orders of a batch without `rejectPartially=true`; that is the fake only.

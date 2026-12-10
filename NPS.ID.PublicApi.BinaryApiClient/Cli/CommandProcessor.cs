@@ -539,7 +539,13 @@ public sealed class CommandProcessor(Connections connections, FrameRecorder reco
               cfgsub | cfgunsub      Configuration / user profile (required before 'order' can auto-pick a portfolio)
               order [k=v ...]        Enter an order. Defaults: random tradable contract & portfolio, SELL LIMIT GFS qty=3000 price=2500.
                                      Keys: side=buy|sell qty= price= contract= portfolio= area= market=local|xbid clientOrderId=<verbatim, "" ok>
-                                           tif=ioc|fok|gtd|gfs expire=<minutes, GTD only> state=acti|hibe text=
+                                           tif=ioc|fok|gtd|gfs expire=<minutes, GTD only> expireAt=<ISO-8601 UTC|unix ms, GTD, unrounded>
+                                           state=acti|hibe text=  and the bare flag 'force' (Guard:AllowForce)
+              batch ...              Several orders in one entry. Explicit: batch [rejectPartially=true|false] [force] [common k=v ...] ; k=v ... ; k=v ...
+                                     Generator: batch n=<1..500> [invalid=<pct>%|<count>] [invalid.<key>=<v> ...] [clientOrderId=<prefix>] [rejectPartially=] [force] [k=v ...]
+              cross <orderId> [qty=] [tif=] [portfolio=] [area=] [force]
+                                     Opposite order at the target's price (default IOC, qty = remaining); target from the order cache
+                                     or the local view. Test host only, also with the guard off
               modify <id> [k=v ...]  Modify a cached order (<id> = order_id, client_order_id or 'last'). Keys: qty price tif expire expireAt text
                                      foreign=yes: any company order (needs Trading:Guard:AllowForeign); not in the cache also needs
                                      contract= qty= price= tif= (expire=/expireAt= for GTD) portfolio= market= area= side=
