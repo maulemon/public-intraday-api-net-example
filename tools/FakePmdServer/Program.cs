@@ -445,6 +445,20 @@ internal sealed class FakeState(int heartbeatMs, int expiresIn)
             s.Push(new Trd.ServerFrame { OrderExecutionReport = new Trd.OrderExecutionReportPayload { IsSnapshot = false, OrderExecutionReports = { reports } } });
     }
 
+    /// <summary>The fake's per-order validation (README table). Empty = valid.</summary>
+    private static List<Trd.Error> OrderChecks(Trd.Order o)
+    {
+        var errors = new List<Trd.Error>();
+        void Add(Trd.OrderErrorCode code, string text) => errors.Add(new Trd.Error { Code = code, Message = "Fake: " + text });
+        var id = o.ClientOrderId ?? "";
+        if (id.Length > 40) Add(Trd.OrderErrorCode.FieldLengthInvalid, "client_order_id longer than 40");
+        if (id.Any(ch => ch > 127)) Add(Trd.OrderErrorCode.NonAsciiCharactersNotAllowed, "client_order_id not ASCII");
+        if (o.HasQuantity && o.Quantity <= 0 || !o.HasQuantity) Add(Trd.OrderErrorCode.FieldOutOfRange, "quantity must be > 0");
+        if (o.HasUnitPrice && Math.Abs(o.UnitPrice) > 999999999) Add(Trd.OrderErrorCode.FieldOutOfRange, "unit_price outside +-999999999");
+        if (string.IsNullOrEmpty(o.PortfolioId)) Add(Trd.OrderErrorCode.MissingRequiredField, "portfolio_id missing");
+        return errors;
+    }
+
     /// <summary>Handles a trading request: ack, then execution reports to every OER subscriber.</summary>
     public Trd.ServerFrame HandleTradingRequest(Session session, string? requestId, Trd.TradingRequest request, out List<Trd.OrderExecutionReport> reports)
     {
@@ -453,8 +467,26 @@ internal sealed class FakeState(int heartbeatMs, int expiresIn)
         switch (request.RequestCase)
         {
             case Trd.TradingRequest.RequestOneofCase.Entry:
-                foreach (var o in request.Entry.Orders)
+                if (request.Entry.Orders.Count == 0)
                 {
+                    ack.RequestErrors.Add(new Trd.Error { Code = Trd.OrderErrorCode.MissingRequiredField, Message = "Fake: entry has no orders" });
+                    break;
+                }
+
+                var checks = request.Entry.Orders.Select(OrderChecks).ToList();
+                var rejectAll = checks.Any(c => c.Count > 0) && !(request.Entry.HasRejectPartially && request.Entry.RejectPartially);
+                for (var i = 0; i < checks.Count; i++)
+                {
+                    var o = request.Entry.Orders[i];
+                    if (checks[i].Count > 0 || rejectAll)
+                    {
+                        var rej = new Trd.OrderAck { ClientOrderId = o.ClientOrderId ?? "", State = Trd.OrderAckState.Rejected, MarketType = request.Entry.MarketType };
+                        rej.Errors.AddRange(checks[i].Count > 0 ? checks[i] : [new Trd.Error { Code = Trd.OrderErrorCode.IllegalField, Message = "Fake: another order of the entry was rejected (rejectPartially off)" }]);
+                        ack.Acks.Add(rej);
+                        Log($"[{session.Id}] order entry REJECTED client_order_id={o.ClientOrderId}: {string.Join(", ", rej.Errors.Select(e => e.Code))}");
+                        continue;
+                    }
+
                     var r = Added(request.Entry.MarketType, o, User);
                     reports.Add(r);
                     ack.Acks.Add(new Trd.OrderAck { ClientOrderId = o.ClientOrderId ?? "", OrderId = r.OrderId, State = Trd.OrderAckState.Pending, MarketType = request.Entry.MarketType });

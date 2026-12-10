@@ -57,6 +57,16 @@ Only what the client's order guard needs; no matching engine:
 
 - `subscribe order_execution_report` → a snapshot of every order the fake knows; `subscribe private_trade` → an empty snapshot. Other subscriptions are logged, not answered.
 - Order entry → `trading_ack` (echoes `request_id`, one `PENDING` ack per order) and an ADDED report (`ORDER_ACTION_USER_ADDED`, ACTI) to every OER subscriber: order ids from 9000001, `created_at_ms` = now, `client_order_id`, contract, area, portfolio, side, price, quantity, time in force and expiry echoed.
+- Order entry rejections (ack `REJECTED`, `OrderAck.errors`; no report, nothing added). `reject_partially` unset/false and any bad order: **all** orders of the entry are `REJECTED` (the good ones with `ILLEGAL_FIELD`); `true`: only the bad ones, the rest `PENDING` as above. An entry with no orders: `request_errors` `MISSING_REQUIRED_FIELD`.
+
+  | Rule | Code |
+  |---|---|
+  | `client_order_id` longer than 40 | `FIELD_LENGTH_INVALID` |
+  | `client_order_id` not ASCII | `NON_ASCII_CHARACTERS_NOT_ALLOWED` |
+  | `quantity` missing or <= 0 | `FIELD_OUT_OF_RANGE` |
+  | `unit_price` outside +-999999999 | `FIELD_OUT_OF_RANGE` |
+  | `portfolio_id` missing or empty | `MISSING_REQUIRED_FIELD` |
+
 - Modify (price and/or quantity) → `USER_MODIFIED` on the **same** order id, revision + 1. Deactivate → state HIBE, `USER_HIBERNATED`. Unknown order → ack with `ORDER_ERROR_CODE_ITEM_NOT_FOUND`.
 - `ctl/trade/<orderId>` sends one private trade (completed, one leg referencing the order) to every private-trade subscriber; `ctl/other-oer` pushes one other-user ADDED report on demand.
 
