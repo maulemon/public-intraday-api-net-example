@@ -789,3 +789,10 @@ exec trading cleanup
 
 - `guard.order-refused` `rule`, `guard.order-forced` `bypassed`, `guard.foreign-action`, `guard.cross-fill`, `guard.tripped`, `guard.cleanup` (§7).
 - `trading.json` in the evidence folder: one item per request, with its ack, errors and the reports that name its order ids. The fake server's rejections (`tools/FakePmdServer/README.md`) give `ILLEGAL_FIELD` to the good orders of a batch without `rejectPartially=true`; that is the fake only.
+
+### Guard order of checks (pdtest)
+
+- Per order the guard checks, in this order: `tripped`, `test-host`, `not-ours`, `market-area`, `portfolio`, `contract-state`, `lead-time`, `quantity`, `tif`, `expire`, `book-unknown`, `distance`, `self-cross`, then the limits. The first failing rule is reported.
+- A `batch` checks its orders one after another and stops at the first refusal. A valid first order that would cross one of our resting opposite orders therefore refuses the whole batch as `self-cross`, before the invalid order's `quantity` is reached. Run `trading cleanup` between such tests, or pick the side and price accordingly.
+- With an empty opposite side the bounds apply instead of the distance rule. The pdtest profile sets neither, so the defaults hold: a buy needs `price <= EmptyBookMaxBuy` (0), and a sell is refused (`EmptyBookMinSell` is `long.MaxValue`).
+- `cross` without `portfolio=` takes the portfolio from the configuration: `cfgsub` must have answered first.
