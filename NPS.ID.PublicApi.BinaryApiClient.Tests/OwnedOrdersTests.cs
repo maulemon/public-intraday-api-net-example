@@ -399,4 +399,18 @@ public class OwnedOrdersTests
         Assert.Equal(2, o.PendingCount);                                  // not dropped: cleanup still lists them
         Assert.True(o.IsOurs(Np(2, "[bapi 1970c457.0]", price: 1)));     // rule (b) has no age limit
     }
+
+    [Fact]
+    public void ForeignReportWithOtherClientIdAndSameFieldsDoesNotTakeOurSlot()
+    {
+        var o = new OwnedOrders();
+        o.Add("r1", MarketType.Local, [new OwnedOrders.SlotOrder("PF", "X", null, Fields, "mine")], DateTime.UtcNow);
+        Assert.False(o.IsOurs(Np(900, client: "")));
+        o.ReportSeen(Np(900, client: ""));
+        Assert.Equal(1, o.PendingCount);
+        Assert.True(o.IsOurs(Np(701, client: "X")));   // our own report: rule (a)
+    }
+
+    [Fact]
+    public void EmptyClientIdStillFieldMatchesAnEmptySentId() => Assert.True(Slots(("r1", null)).IsOurs(Np(703, client: "")));
 }

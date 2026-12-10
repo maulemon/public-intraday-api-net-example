@@ -192,7 +192,7 @@ public sealed class OwnedOrders
 
     /// <summary>
     /// The unacked slot of ours (no order id, same market) that report <paramref name="r"/> belongs to: (a) the unique client order id (+ portfolio);
-    /// (b) its <c>Text</c> equals the slot's label marker; (c) all sent fields equal (market, portfolio, contract, area, side, price, quantity, tif),
+    /// (b) its <c>Text</c> equals the slot's label marker; (c) all sent fields equal (market, portfolio, client order id, contract, area, side, price, quantity, tif),
     /// the oldest slot first, only for a slot sent within <see cref="FieldMatchWindow"/> and when the report's text is empty or equals the text we sent
     /// (a different non-empty text is a foreign order). (b) and (c) skip slots reserved for another order id; with <paramref name="consume"/> (ReportSeen) they need the slot reserved for this one.
     /// </summary>
@@ -206,7 +206,7 @@ public sealed class OwnedOrders
         if (r.HasText && r.Text.Length > 0 && free.FirstOrDefault(p => p.Marker == r.Text) is { } byLabel) return byLabel;
         var recent = _utcNow() - FieldMatchWindow;
         var text = r.HasText ? r.Text : "";
-        return free.FirstOrDefault(p => p.Fields is { } f && p.SentAt >= recent && p.Portfolio == r.PortfolioId && f.Matches(r) && (text.Length == 0 || text == p.SentText));
+        return free.FirstOrDefault(p => p.Fields is { } f && p.SentAt >= recent && p.Portfolio == r.PortfolioId && string.Equals(p.ClientOrderId, r.ClientOrderId, StringComparison.Ordinal) && f.Matches(r) && (text.Length == 0 || text == p.SentText));
     }
 
     /// <summary>An execution report of one of our orders arrived: its entry is no longer pending.</summary>
