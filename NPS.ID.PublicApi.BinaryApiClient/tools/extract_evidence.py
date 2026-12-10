@@ -13,6 +13,8 @@ Writes <outDir>/<ID>/:
                     deltas are capped at N per (conn, type, area) (default 30), the rest only counted
   lifecycle.ndjson  ctl events: ws.*, sso.*, reconnect.*, connection.*, contract.*, check.*, guard.*, token.*
                     (check.* capped like deltas)
+  trading.json      per TRD request: requestId, sentAt, request, ack, error, reports (order_execution_report /
+                    private_trade naming its order or client order ids); plus unmatched TRD frames. Never capped
   heartbeats.json   count, first/last ts, and intervals in ms
   manifest.json     ranges, wsSessions, per-type/area counts, truncation counts, redactions, source files
 Events keep the recorder's exact shape (seq, ts, conn, dir, type, requestId, wsSession, frame/data, bytes, raw, ...).
@@ -76,6 +78,60 @@ def find_marks(session, scenario_id):
     if not later:
         sys.exit(f"no '{scenario_id} end' mark after seq {lo} (scenario still running?)")
     return lo, later[0]
+
+
+# refOrderId: private trade legs; previousOrderId / originalOrderId: reports after a modify
+ID_KEYS = ("orderId", "clientOrderId", "refOrderId", "previousOrderId", "originalOrderId")
+
+
+def frame_ids(obj, out=None):
+    """Every non-empty order id / client order id anywhere in a frame (strings; protobuf JSON writes int64 as strings)."""
+    out = set() if out is None else out
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in ID_KEYS and v not in ("", None):
+                out.add(str(v))
+            else:
+                frame_ids(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            frame_ids(v, out)
+    return out
+
+
+def build_trading(trd):
+    """trading.json body from scrubbed TRD events (seq order): one item per request, plus unmatched frames.
+
+    A request owns its ack/error frames (same requestId) and the order_execution_report / private_trade frames
+    sharing an order id or non-empty client order id with the request or its acks. A report can sit in several items.
+    """
+    items = collections.OrderedDict()
+    for e in trd:
+        if e["dir"] == "out" and e.get("requestId"):
+            items[e["requestId"]] = {"requestId": e["requestId"], "sentAt": e["ts"], "seq": e["seq"],
+                                     "request": e.get("frame"), "ack": [], "error": [], "reports": [], "_ids": frame_ids(e.get("frame"))}
+    unmatched = []
+    for e in trd:
+        it = items.get(e.get("requestId"))
+        if it is not None and e["dir"] == "in" and e["type"] in ("trading_ack", "error"):
+            it["ack" if e["type"] == "trading_ack" else "error"].append({"seq": e["seq"], "ts": e["ts"], "frame": e.get("frame")})
+            it["_ids"] |= frame_ids(e.get("frame"))
+    for e in trd:
+        if e["type"] not in ("order_execution_report", "private_trade"):
+            if e.get("requestId") not in items:
+                unmatched.append(e)
+            continue
+        ids = frame_ids(e.get("frame"))
+        hit = [it for it in items.values() if it["_ids"] & ids]
+        for it in hit:
+            it["reports"].append({"seq": e["seq"], "ts": e["ts"], "type": e["type"], "frame": e.get("frame")})
+        if not hit:
+            unmatched.append(e)
+    for it in items.values():
+        del it["_ids"]
+    return {"requests": list(items.values()),
+            "unmatched": [{"seq": e["seq"], "ts": e["ts"], "dir": e["dir"], "type": e["type"],
+                           "requestId": e.get("requestId"), "frame": e.get("frame")} for e in unmatched]}
 
 
 def main():
@@ -160,6 +216,7 @@ def main():
     per_key = collections.Counter()
     ws = set()
     hb = collections.defaultdict(list)
+    trd = []
     ts_first = ts_last = None
     for s in sorted(events):
         e = events[s]
@@ -186,6 +243,8 @@ def main():
         if username and json.dumps(e) != before and "raw" in e:
             e.pop("raw", None)
             e["rawRemoved"] = True
+        if e["conn"] == "TRD" and e["dir"] in ("in", "out") and e["type"] not in ("heartbeat", "connected"):
+            trd.append(e)  # before the delta cap: trading.json keeps every TRD frame
         if e["dir"] == "out" or e["type"] in ("control.request", "scenario.mark"):
             tgt = "requests"
         elif e["dir"] == "in":
@@ -210,6 +269,9 @@ def main():
         return {"count": len(ts), "first": ts[0] if ts else None, "last": ts[-1] if ts else None,
                 "intervalMs": {"min": min(d), "max": max(d), "n": len(d)} if d else None}
 
+    trading = build_trading(trd)
+    with open(os.path.join(out_dir, "trading.json"), "w", encoding="utf-8") as f:
+        json.dump(trading, f, indent=1, ensure_ascii=False)
     with open(os.path.join(out_dir, "heartbeats.json"), "w") as f:
         json.dump({c: intervals(v) for c, v in hb.items()}, f, indent=1)
     with open(os.path.join(out_dir, "manifest.json"), "w") as f:
@@ -217,7 +279,10 @@ def main():
             "id": a.id, "seqRanges": ranges, "tsFirst": ts_first, "tsLast": ts_last,
             "wsSessions": sorted(f"{c}:{w}" for c, w in ws),
             "source": sources,
-            "deltaCap": a.delta_cap, "written": written, "countsByConnDirTypeArea": dict(sorted(counts.items())),
+            "deltaCap": a.delta_cap, "written": written,
+            "trading": {"file": "trading.json", "requests": len(trading["requests"]),
+                        "unmatched": len(trading["unmatched"])},
+            "countsByConnDirTypeArea": dict(sorted(counts.items())),
             "truncatedByConnDirTypeArea": dict(sorted(truncated.items())), "redactions": redactions,
         }, f, indent=1)
     print(json.dumps({"id": a.id, "seq": [a.lo, a.hi], "out": out_dir, "written": written,
