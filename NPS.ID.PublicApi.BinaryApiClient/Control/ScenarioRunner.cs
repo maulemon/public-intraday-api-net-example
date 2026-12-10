@@ -126,7 +126,7 @@ public sealed partial class ScenarioRunner(CommandProcessor processor, FrameReco
 
             case "wait-for":
             {
-                var kv = KeyValues(rest);
+                var kv = FilterArgs.Parse(rest, [.. FilterArgs.FilterKeys, "count", "timeout", "optional"]);
                 var count = kv.TryGetValue("count", out var c) ? int.Parse(c) : 1;
                 var timeout = TimeSpan.FromSeconds(kv.TryGetValue("timeout", out var t) ? ParseDouble(t) : 10);
                 var optional = kv.GetValueOrDefault("optional") is "true" or "1";
@@ -189,7 +189,7 @@ public sealed partial class ScenarioRunner(CommandProcessor processor, FrameReco
             {
                 var m = Comparison().Match(rest);
                 if (!m.Success) throw new ArgumentException("Usage: assert events <key=value …> <op> <n>");
-                var filter = Filter(KeyValues(m.Groups["lhs"].Value));
+                var filter = Filter(FilterArgs.Parse(m.Groups["lhs"].Value, FilterArgs.FilterKeys));
                 var actual = recorder.Recent(filter, startSeq).Count;
                 detail = new { actual, inMemoryFrom = recorder.OldestSeqInMemory, scenarioStart = startSeq };
                 return Compare(actual, m.Groups["op"].Value, long.Parse(m.Groups["n"].Value));
@@ -229,7 +229,6 @@ public sealed partial class ScenarioRunner(CommandProcessor processor, FrameReco
         return i < 0 ? (text.ToLowerInvariant(), "") : (text[..i].ToLowerInvariant(), text[(i + 1)..].Trim());
     }
 
-    private static Dictionary<string, string> KeyValues(string text) => FilterArgs.Parse(text);
 
     private static Func<RecordedEvent, bool> Filter(IReadOnlyDictionary<string, string> kv)
     {

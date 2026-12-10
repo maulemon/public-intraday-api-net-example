@@ -191,6 +191,18 @@ public class TradingIdsTests
         Assert.Equal("", FilterArgs.Parse("requestId=")["requestId"]); // empty value: any key, as before
     }
 
+    [Fact]
+    public void Unknown_filter_key_fails_naming_it_and_known_keys_pass()
+    {
+        var ex = Assert.Throws<ArgumentException>(() => FilterArgs.Parse("badkey=1", FilterArgs.FilterKeys));
+        Assert.Contains("badkey", ex.Message);
+        Assert.Contains("clientOrderId", ex.Message);
+        Assert.Equal(6, FilterArgs.Parse("type=a conn=b dir=in requestId=r clientOrderId= orderId=1", FilterArgs.FilterKeys).Count);
+        Assert.Throws<ArgumentException>(() => FilterArgs.Parse("count=1", FilterArgs.FilterKeys)); // assert events takes no count
+        Assert.Throws<ArgumentException>(() => FilterArgs.CheckKeys(["after", "bogus"], ["after"]));
+        FilterArgs.CheckKeys(["after", "TYPE"], ["after", "type"]);
+    }
+
     [Theory]
     [InlineData("clientOrderId=\"abc")]   // unterminated quote
     [InlineData("type=a nokey")]            // no '='

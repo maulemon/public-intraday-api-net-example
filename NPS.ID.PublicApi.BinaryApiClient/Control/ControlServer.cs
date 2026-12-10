@@ -294,6 +294,8 @@ public sealed class ControlServer(
 
     private async Task<string> EventsAsync(JsonElement r, CancellationToken ct)
     {
+        FilterArgs.CheckKeys(r.EnumerateObject().Select(x => x.Name).Where(k => k != "command"),
+            ["after", "conn", "type", "dir", "requestId", "clientOrderId", "orderId", "limit", "wait", "source"]);
         var after = Long(r, "after") ?? 0;
         var limit = Math.Clamp(Int(r, "limit") ?? 100, 1, MaxLimit);
         var wait = TimeSpan.FromSeconds(Math.Clamp(Double(r, "wait") ?? 0, 0, MaxWait.TotalSeconds));
