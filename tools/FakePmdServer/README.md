@@ -49,6 +49,8 @@ Models the documented TRD recovery aid `?abortExisting=true` (and, for tests, th
 - On an endpoint that is not listed the parameter is **ignored** (log `abortExisting=true ignored`): the login is checked like any other, so during a ghost it is refused.
 - `ctl/abort-existing/<pmd,trd|none>` changes the list at runtime.
 
+`--ack-without-order-id` (default off) makes order-entry PENDING acks carry no order id, as on NP; the id then appears only in the execution report (also `ctl/ack-without-order-id/on|off`).
+
 Session 6's fake run uses `--ghost-seconds 60 --abort-existing trd`: G1h-T is released at once, G1h-P shows the "ignored" path.
 
 ## Minimal order flow (TRD)
@@ -110,6 +112,7 @@ curl -X POST localhost:5099/ctl/trade/9000001
 | `abort` | Drops every TCP connection without a close frame |
 | `reject/on`, `reject/off` | New upgrades succeed (101), then get `error{"Error: API User fake-user can login only once. Disconnecting"}` and a 1000 close with the same text. Open sessions are not touched; use `close` to force a reconnect |
 | `throttle/on`, `throttle/off` | Same with the text `Error: Login Throttling limit reached. Disconnecting` |
+| `ack-without-order-id/on`, `…/off` | Same as `--ack-without-order-id`: the PENDING ack of an order **entry** has no `order_id` (as on NP in T2); the id is only in the execution report. Deactivate and modify acks are unchanged. Default off |
 | `mute/on`, `mute/off` | Stops heartbeats and data on open sessions, socket stays open |
 | `deltas/on`, `deltas/off` | One local view delta per second per subscribed area |
 | `heartbeat/<ms>` | Heartbeat interval announced to **new** sessions |

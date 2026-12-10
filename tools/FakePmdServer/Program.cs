@@ -14,6 +14,7 @@ var expiresIn = 3600;
 var ghostSeconds = 0;
 var ghostSameSessionReleases = false;
 var otherUserOer = false;
+var ackWithoutOrderId = false;
 var abortExisting = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 for (var i = 0; i < args.Length; i++)
 {
@@ -25,6 +26,7 @@ for (var i = 0; i < args.Length; i++)
         case "--ghost-seconds" when i + 1 < args.Length: ghostSeconds = int.Parse(args[++i]); break;
         case "--ghost-same-session-releases": ghostSameSessionReleases = true; break;
         case "--other-user-oer": otherUserOer = true; break;
+        case "--ack-without-order-id": ackWithoutOrderId = true; break;
         case "--abort-existing" when i + 1 < args.Length:
             foreach (var e in args[++i].Split(',', StringSplitOptions.RemoveEmptyEntries)) abortExisting.Add(e.Trim().ToUpperInvariant());
             break;
@@ -33,7 +35,7 @@ for (var i = 0; i < args.Length; i++)
 
 var state = new FakeState(heartbeatMs, expiresIn)
 {
-    GhostSeconds = ghostSeconds, GhostSameSessionReleases = ghostSameSessionReleases, OtherUserOer = otherUserOer,
+    GhostSeconds = ghostSeconds, GhostSameSessionReleases = ghostSameSessionReleases, OtherUserOer = otherUserOer, AckWithoutOrderId = ackWithoutOrderId,
     AbortExistingEndpoints = abortExisting,
 };
 var builder = WebApplication.CreateSlimBuilder();
@@ -87,6 +89,8 @@ internal sealed class FakeState(int heartbeatMs, int expiresIn)
 
     /// <summary>After the first order entry of a TRD session, also report an order of another user (cleanup ownership test).</summary>
     public volatile bool OtherUserOer;
+    /// <summary>NP (T2): the PENDING ack of an order entry has no order id; it first appears in the execution report.</summary>
+    public volatile bool AckWithoutOrderId;
 
     private readonly ConcurrentDictionary<string, Session> _sessions = new(); // key: unique per connection
     private readonly ConcurrentDictionary<string, long> _frames = new();
@@ -159,6 +163,7 @@ internal sealed class FakeState(int heartbeatMs, int expiresIn)
                 return Results.Text($"aborted {aborting} session(s)");
             case "reject": Reject = on ?? throw Usage("reject/on|off"); return Results.Text($"reject {Reject}");
             case "throttle": Throttle = on ?? throw Usage("throttle/on|off"); return Results.Text($"throttle {Throttle}");
+            case "ack-without-order-id": AckWithoutOrderId = on ?? throw Usage("ack-without-order-id/on|off"); return Results.Text($"ack-without-order-id {AckWithoutOrderId}");
             case "mute": Mute = on ?? throw Usage("mute/on|off"); return Results.Text($"mute {Mute}");
             case "deltas": Deltas = on ?? throw Usage("deltas/on|off"); return Results.Text($"deltas {Deltas}");
             case "heartbeat": HeartbeatMs = int.Parse(arg ?? throw Usage("heartbeat/<ms> (next sessions)")); return Results.Text($"heartbeat {HeartbeatMs} ms");
@@ -494,7 +499,9 @@ internal sealed class FakeState(int heartbeatMs, int expiresIn)
 
                     var r = Added(request.Entry.MarketType, o, User);
                     reports.Add(r);
-                    ack.Acks.Add(new Trd.OrderAck { ClientOrderId = o.ClientOrderId ?? "", OrderId = r.OrderId, State = Trd.OrderAckState.Pending, MarketType = request.Entry.MarketType });
+                    var pending = new Trd.OrderAck { ClientOrderId = o.ClientOrderId ?? "", State = Trd.OrderAckState.Pending, MarketType = request.Entry.MarketType };
+                    if (!AckWithoutOrderId) pending.OrderId = r.OrderId;
+                    ack.Acks.Add(pending);
                     Log($"[{session.Id}] order entry -> {r.OrderId} {r.Side} {r.Quantity}@{r.UnitPrice} contract {r.ContractId} area {r.DeliveryAreaId} client_order_id={r.ClientOrderId}");
                 }
                 break;
