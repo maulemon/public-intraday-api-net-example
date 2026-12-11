@@ -1,3 +1,5 @@
+> **Moved:** this client now lives in BradyPLC/PowerDesk-POC-NP-Test-Tool as PD.NpTestTool.
+
 # Binary API client: agent guide
 
 You are operating a running client connected to the **Nord Pool Intraday Binary API**. It holds two WebSockets:
