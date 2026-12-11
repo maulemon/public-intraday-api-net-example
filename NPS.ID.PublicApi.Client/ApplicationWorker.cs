@@ -177,6 +177,19 @@ public class ApplicationWorker
         {
             _logger.LogInformation("Demo orders disabled (Demo:SendOrders=false)");
         }
+        else if (_demoOptions.InvalidOnly)
+        {
+            if (tradingClient is null)
+            {
+                _logger.LogWarning("Demo:InvalidOnly=true but trading is disabled. Nothing sent.");
+            }
+            else
+            {
+                // Wait for the configuration snapshot / login to settle
+                Thread.Sleep(5000);
+                await SendInvalidOnlyOrdersAsync(tradingClient, _cancellationTokenSource.Token);
+            }
+        }
         else if (tradingClient is null || marketDataClient is null)
         {
             // Example orders need contracts (market data) and configuration (trading)
@@ -562,6 +575,61 @@ public class ApplicationWorker
 
         _logger.LogInformation("[{clientTarget}] Attempting to send incorrect order request.", client.ClientTarget);
         await client.SendAsync(invalidOrderRequest, DestinationHelper.ComposeDestination(Version,"orderEntryRequest"), cancellationToken);
+    }
+
+    /// <summary>
+    /// QA mode (Demo:InvalidOnly): order entries with a quantity below the lot size on a fixed portfolio, area and
+    /// contract. NP rejects them; nothing can trade. Refuses to send if any fixed value is missing.
+    /// </summary>
+    private async Task SendInvalidOnlyOrdersAsync(IClient client, CancellationToken cancellationToken)
+    {
+        var o = _demoOptions;
+        if (string.IsNullOrWhiteSpace(o.InvalidPortfolioId) || o.InvalidAreaId is null ||
+            string.IsNullOrWhiteSpace(o.InvalidContractId) || string.IsNullOrWhiteSpace(o.InvalidClientOrderIdPrefix))
+        {
+            _logger.LogError("Demo:InvalidOnly needs InvalidPortfolioId, InvalidAreaId, InvalidContractId and InvalidClientOrderIdPrefix. Nothing sent.");
+            return;
+        }
+        if (o.InvalidQuantity >= 100)
+        {
+            _logger.LogError("Demo:InvalidQuantity {q} is not below the lot size (100). Nothing sent.", o.InvalidQuantity);
+            return;
+        }
+
+        var count = Math.Clamp(o.InvalidCount, 1, 5);
+        for (var n = 1; n <= count; n++)
+        {
+            var request = new OrderEntryRequest
+            {
+                RequestId = Guid.NewGuid().ToString(),
+                RejectPartially = false,
+                Orders =
+                [
+                    new OrderEntry
+                    {
+                        Text = "QA invalid-only",
+                        ClientOrderId = $"{o.InvalidClientOrderIdPrefix}-{n}",
+                        PortfolioId = o.InvalidPortfolioId,
+                        Side = OrderSide.BUY,
+                        ContractIds = [o.InvalidContractId],
+                        OrderType = OrderType.LIMIT,
+                        Quantity = o.InvalidQuantity,
+                        State = OrderState.ACTI,
+                        UnitPrice = o.InvalidUnitPrice,
+                        TimeInForce = TimeInForce.GFS,
+                        DeliveryAreaId = o.InvalidAreaId.Value,
+                        ExecutionRestriction = ExecutionRestriction.NON
+                    }
+                ]
+            };
+            _logger.LogInformation("[{clientTarget}] QA invalid-only order {n}/{count}: clientOrderId {id}, requestId {rid}",
+                client.ClientTarget, n, count, request.Orders[0].ClientOrderId, request.RequestId);
+            await client.SendAsync(request, DestinationHelper.ComposeDestination(Version, "orderEntryRequest"), cancellationToken);
+            if (n < count)
+            {
+                Thread.Sleep(3000);
+            }
+        }
     }
 
     private async Task SendInvalidOrderModificationRequestAsync(IClient client,
